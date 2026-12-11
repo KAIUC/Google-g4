@@ -81,10 +81,11 @@ python3 linux-relay/colab_relay.py bridge-cmd --server-hint user@your-vps-ip
    ```bash
    python3 linux-relay/colab_relay.py web --web-bind 127.0.0.1 --web-port 8787
    ```
-2. **推荐（桌面控制台零命令联动）**：
+2. **推荐（桌面控制台零命令双向联动）**：
    - 在本机 `%USERPROFILE%\.ssh\config` 配置服务器免密别名（如 `Host vps1`）；
-   - 打开 `ColabControl.exe`，点击 **「更多工具 ▾ → 配置中转服务器与隧道模式...」** 填入别名并保持 **`Auto` 智能匹配**；
-   - 手机在 Telegram 抢卡成功后，电脑端直接点击 **「静默启动 / 重连隧道」**，程序会自动识别服务器已在线并无窗静默桥接 `8080` / `18080` / `8787`（绝不踢断服务器隧道），同时在顶部常驻显示 `通道: 桥接 <别名>` 与云端显存。
+   - 打开 `ColabControl.exe`，点击 **「更多工具 ▾ → 配置中转服务器与隧道模式...」** 填入别名并保持 **`Auto`（优先电脑直连）**；
+   - 手机在 Telegram 抢卡成功后，服务器自动拉通 24h 保活隧道防空闲回收；回到电脑点 **「静默启动 / 重连隧道」** 会**自动调 `/api/stop-tunnel` 释放服务器隧道并优先切回本机直连**（本机断连则自动兜底桥接 `8080` / `18080` / `8787`）；
+   - 关电脑前想继续保住实例不被回收，点控制台 **「更多工具 ▾ → 交接隧道给服务器保活」** 或在手机点 **「🔌 接管隧道(保活)」** 即可无缝转交服务器 24h 占卡。
 3. **命令行方式（无需启动桌面控制台）**：
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File .\linux-relay\client-bridge.ps1 -Server "user@your-vps-ip" -OpenWeb
@@ -119,7 +120,7 @@ export TG_ALLOWED_CHAT_IDS="你的数字ChatID"
 # 若本地 NAS 需走代理连 Telegram API，可追加: export TG_PROXY="http://127.0.0.1:7890"
 python3 linux-relay/tg_bot.py --bind 127.0.0.1 --local-port 8080
 ```
-启动后在手机给机器人发送 `/menu` 即可弹出内联控制按钮（`🚀 抢 G4 满血部署` / `⚡ 智能阶梯` / `📊 查显存与余额` / `🔌 仅重连隧道` / `🛑 收工停卡防扣点` 带二次确认）。机器人同时内置**云端长时闲置防烧钱提醒**（默认 `TG_IDLE_WARN_MINS=60`，连续闲置 60 分钟推送带「立即停卡 / 1 小时后再提醒」按钮的温和提醒，设为 `0` 关闭，绝不擅自自动停卡）。
+启动后在手机给机器人发送 `/menu` 即可弹出 HTML 富文本算力卡片与动态内联按钮（`🚀 抢 G4 满血` / `⚡ 阶梯兜底` / `📊 刷新状态` / `🔌 接管隧道(保活)` ↔ `🔓 释放隧道(让电脑)` / `📜 运行日志` / `🛑 收工停卡` / `💻 电脑怎么连？`，支持原地刷新不刷屏与北京时间显示）。机器人同时内置**云端长时闲置防烧钱提醒**（默认 `TG_IDLE_WARN_MINS=60`，支持「立即停卡 / 延后 6h 继续保活 / 延后 1h」按钮，设为 `0` 关闭，绝不擅自自动停卡）。
 
 ### 3. `systemd` 后台开机常驻（推荐）
 ```bash
