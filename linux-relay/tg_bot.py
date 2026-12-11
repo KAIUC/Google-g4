@@ -169,7 +169,12 @@ def resolve_region_label(endpoint: str) -> str:
     return zone
 
 
-def build_main_keyboard() -> Dict[str, Any]:
+def build_main_keyboard(tunnel_active: bool = False) -> Dict[str, Any]:
+    tunnel_btn = (
+        {"text": "🔓 释放隧道(让电脑)", "callback_data": "stop_tunnel"}
+        if tunnel_active
+        else {"text": "🔌 接管隧道(保活)", "callback_data": "tunnel"}
+    )
     return {
         "inline_keyboard": [
             [
@@ -178,7 +183,7 @@ def build_main_keyboard() -> Dict[str, Any]:
             ],
             [
                 {"text": "📊 刷新状态", "callback_data": "status"},
-                {"text": "🔌 接管隧道", "callback_data": "tunnel"},
+                tunnel_btn,
             ],
             [
                 {"text": "📜 运行日志", "callback_data": "logs"},
@@ -209,9 +214,10 @@ def build_idle_warn_keyboard() -> Dict[str, Any]:
         "inline_keyboard": [
             [
                 {"text": "🛑 立即收工停卡", "callback_data": "stop_ask"},
-                {"text": "🔕 1小时后再提醒", "callback_data": "snooze_idle"},
+                {"text": "🔕 延后6h(继续保活)", "callback_data": "snooze_idle_6h"},
             ],
             [
+                {"text": "🔕 1小时后再提醒", "callback_data": "snooze_idle"},
                 {"text": "📊 刷新最新状态", "callback_data": "status"},
             ],
         ]
@@ -241,12 +247,13 @@ def format_welcome_text(idle_warn_mins: int = 60) -> str:
         "<i>海外中转抢卡 · 满血 6M KV 部署 · 零端口暴露</i>",
         "",
         "<b>快捷功能</b>",
-        "• 🚀 <b>抢 G4 满血</b>：G4 96G + Infernix 6M KV 缓存池",
+        "• 🚀 <b>抢 G4 满血</b>：抢 G4 + 满血 6M KV 部署 + 自动服务器保活",
         "• ⚡ <b>阶梯兜底</b>：G4 → H100(SGLang) → A100(llama.cpp)",
         "• 📊 <b>刷新状态</b>：实时显存、续航、KV 热池与实例区位",
-        "• 🔌 <b>接管隧道</b>：将云端隧道切回服务器（供电脑桥接）",
+        "• 🔌 <b>接管隧道(保活)</b>：电脑不在线时转服务器 24h 占卡防回收",
         "• 🛑 <b>收工停卡</b>：二次确认销毁全部实例，彻底止费",
         "",
+        "💡 <i>电脑在线时在桌面控制台点「静默启动 / 重连隧道」，会自动释放服务器隧道并优先切回电脑直连。</i>",
         f"🛡 防烧钱看门狗：{esc(idle_tag)}",
         "👇 点下方按钮即可操作，原地刷新不刷屏：",
     ])
@@ -257,13 +264,13 @@ def format_connect_guide_text(local_port: int = 8080) -> str:
     return "\n".join([
         "<b>💻 手机抢到卡后，电脑如何连接？</b>",
         "",
-        "<b>方式 1 · 桌面控制台一键自动联动（推荐）</b>",
+        "<b>方式 1 · 电脑在线一键直连（推荐 · 自动双向防互踢）</b>",
         "1. 在电脑打开 <b>Colab 算力控制台</b>（<code>ColabControl.exe</code>）",
         "2. 点击 <b>「静默启动 / 重连隧道」</b>",
-        "3. 程序会自动识别服务器隧道在线，零互踢静默桥接 <code>8080</code> / <code>18080</code> / <code>8787</code>，顶部显示 <code>通道: 桥接 vps1</code>",
-        "4. 打开 <b>OpenCode</b> 直接对话，配置一行无需改动",
+        "3. 控制台会<b>自动通知服务器释放隧道</b>，并优先切回电脑本机直连（自动接管 <code>[?]</code> 孤儿卡，若本机断连则自动兜底桥接服务器）",
+        "4. 准备关电脑但想保住卡不被回收：点控制台「更多工具 ▾ → 交接隧道给服务器保活」，或直接在本机器人点 <b>「🔌 接管隧道(保活)」</b>",
         "",
-        "<b>方式 2 · 命令行直接桥接（点下方代码可复制）</b>",
+        "<b>方式 2 · 命令行走服务器桥接（点下方代码可复制）</b>",
         f"<pre>{esc(cmd)}</pre>",
         "",
         f"<i>提示：桥接成功后本机 <code>127.0.0.1:{int(local_port)}/v1</code> 立即可用，浏览器还可打开 <code>http://127.0.0.1:8787</code>。</i>",
@@ -363,12 +370,12 @@ def format_status_text(st: Dict[str, Any], task_running: bool, task_name: str) -
     if http_online:
         model_id = st.get("model_id") or "OK"
         pid_str = f"PID {st.get('tunnel_pid')}" if st.get("tunnel_pid") else "活跃"
-        lines.append(f"🔗 <b>中转通道</b>：🟢 已连通 <code>{esc(model_id)}</code>（{esc(pid_str)}）")
+        lines.append(f"🔗 <b>中转通道</b>：🟢 服务器 24h 保活中 · <code>{esc(model_id)}</code>（{esc(pid_str)}）")
     elif tunnel_alive:
         lines.append(f"🔗 <b>中转通道</b>：🟡 隧道建连中（PID {esc(st.get('tunnel_pid'))}）")
     elif active is not None and int(active) > 0:
-        lines.append("🔗 <b>中转通道</b>：🟡 未经服务器中转")
-        lines.append("   <i>当前可能走电脑直连；点「🔌 接管隧道」可切至服务器</i>")
+        lines.append("🔗 <b>中转通道</b>：🟡 当前由电脑直连 / 未走服务器")
+        lines.append("   <i>电脑不在线或关机前点「🔌 接管隧道(保活)」可转服务器 24h 防回收</i>")
     else:
         lines.append("🔗 <b>中转通道</b>：⚪ 未连接")
 
@@ -519,12 +526,13 @@ class IdleWatchdog:
             self.warned = False
             self.snooze_until = 0.0
 
-    def snooze(self, now: Optional[float] = None) -> None:
+    def snooze(self, now: Optional[float] = None, duration_secs: Optional[int] = None) -> None:
         t = time.monotonic() if now is None else float(now)
+        dur = self.snooze_secs if duration_secs is None else max(60, int(duration_secs))
         with self._lock:
             self.idle_since = t
             self.warned = False
-            self.snooze_until = t + self.snooze_secs
+            self.snooze_until = t + dur
 
     def evaluate(
         self,
@@ -720,7 +728,8 @@ class TelegramClient:
             {"command": "status", "description": "实时显存、续航、KV 热池与实例状态"},
             {"command": "start_g4", "description": "一键抢 G4 并部署满血 6M KV Infernix"},
             {"command": "start_auto", "description": "智能阶梯抢卡 (G4→H100→A100)"},
-            {"command": "tunnel", "description": "由服务器接管 / 重连 Colab 隧道"},
+            {"command": "tunnel", "description": "由服务器接管隧道（电脑不在线时 24h 保活防回收）"},
+            {"command": "stop_tunnel", "description": "释放服务器隧道让给电脑直连（保留云端显卡）"},
             {"command": "connect", "description": "查看电脑端一键连接指引"},
             {"command": "logs", "description": "查看最近运行日志"},
             {"command": "stop", "description": "收工停卡防扣点（二次确认）"},
@@ -737,12 +746,14 @@ def callback_toast_for_action(action: str) -> str:
         "status": "🔍 正在刷新云端与隧道状态…",
         "start:G4": "🚀 启动抢 G4 满血部署…",
         "start:auto": "⚡ 启动智能阶梯抢卡…",
-        "tunnel": "🔌 正在接管服务器隧道…",
+        "tunnel": "🔌 正在接管隧道至服务器端口保活…",
+        "stop_tunnel": "🔓 正在释放服务器隧道（保留云端卡）…",
         "logs": "📜 加载运行日志…",
         "connect": "💻 显示电脑连接指引",
         "stop_ask": "⚠️ 请二次确认停卡",
         "stop_confirm": "🛑 正在停止隧道并销毁实例…",
         "snooze_idle": "🔕 已延后 1 小时提醒",
+        "snooze_idle_6h": "🔕 已延后 6 小时提醒（继续保活）",
         "cancel": "已取消操作",
     }
     return mapping.get(action, "已收到指令")
@@ -870,14 +881,15 @@ class RelayBotRunner:
 
                 summary = format_status_text(st, False, "")
                 tip = (
-                    "\n\n💡 <i>回到电脑打开 ColabControl 点「静默启动 / 重连隧道」即可自动桥接。</i>"
+                    "\n\n💡 <i>服务器隧道已拉通 24h 保活防回收；回到电脑点「静默启动 / 重连隧道」会自动释放服务器隧道并优先切回本机直连。</i>"
                     if (show_connect_tip and st.get("http_online"))
                     else ""
                 )
+                tun_active = bool(st.get("http_online") or st.get("tunnel_alive"))
                 client.send_message(
                     chat_id,
                     f"<b>✅ {esc(name)} 已完成</b>（用时 {esc(format_duration(elapsed))}）\n\n{summary}{tip}",
-                    reply_markup=build_main_keyboard(),
+                    reply_markup=build_main_keyboard(tunnel_active=tun_active),
                 )
             except Exception as exc:
                 elapsed = time.monotonic() - started_at
@@ -930,11 +942,12 @@ class RelayBotRunner:
                 self._last_status = st
                 with self.lock:
                     running, name = self.task_running, self.task_name
+                tun_active = bool(st.get("http_online") or st.get("tunnel_alive"))
                 self.client.send_or_edit(
                     chat_id,
                     target_mid,
                     format_status_text(st, running, name),
-                    reply_markup=build_main_keyboard(),
+                    reply_markup=build_main_keyboard(tunnel_active=tun_active),
                 )
             except Exception as exc:
                 self.client.send_or_edit(
@@ -981,11 +994,29 @@ class RelayBotRunner:
         elif action in ("/tunnel", "tunnel"):
             self._start_bg(
                 chat_id,
-                "接管 / 重连 Colab 隧道",
+                "接管隧道至服务器端口（24h 保活）",
                 lambda sink: colab_relay.spawn_detached_tunnel(self.args, sink),
                 source_message_id=None,
                 show_connect_tip=True,
             )
+        elif action in ("/stop_tunnel", "stop_tunnel"):
+            def _release_job() -> None:
+                stopped = colab_relay.stop_local_tunnel()
+                st = colab_relay.collect_status(
+                    self.args.session, self.args.bind, self.args.local_port,
+                    self.args.colab_bin, self.args.proxy, skip_cloud=False,
+                )
+                self._last_status = st
+                with self.lock:
+                    running, name = self.task_running, self.task_name
+                hdr = f"<b>🔓 已释放服务器隧道</b>（保留云端显卡 · 清理进程组 {stopped}）\n<i>现在可在电脑控制台直接本机直连，绝不互踢。</i>\n\n"
+                self.client.send_or_edit(
+                    chat_id,
+                    source_message_id if action == "stop_tunnel" else None,
+                    hdr + format_status_text(st, running, name),
+                    reply_markup=build_main_keyboard(tunnel_active=False),
+                )
+            threading.Thread(target=_release_job, daemon=True).start()
         elif action in ("/connect", "connect"):
             self.client.send_or_edit(
                 chat_id,
@@ -1010,16 +1041,17 @@ class RelayBotRunner:
                 source_message_id=source_message_id,
                 show_connect_tip=False,
             )
-        elif action == "snooze_idle":
-            self.idle_watchdog.snooze()
+        elif action in ("snooze_idle", "snooze_idle_6h"):
+            hrs = 6 if action == "snooze_idle_6h" else 1
+            self.idle_watchdog.snooze(duration_secs=hrs * 3600)
             tz, label = get_display_tz()
-            next_dt = datetime.datetime.now(tz) + datetime.timedelta(seconds=self.idle_watchdog.snooze_secs)
+            next_dt = datetime.datetime.now(tz) + datetime.timedelta(hours=hrs)
             self.client.send_or_edit(
                 chat_id,
                 source_message_id,
-                f"<b>🔕 已延后闲置提醒</b>\n"
-                f"若云端 GPU 仍持续闲置，将在 <code>{next_dt.strftime('%H:%M')} {esc(label)}</code> 后再次提醒。",
-                reply_markup=build_main_keyboard(),
+                f"<b>🔕 已延后 {hrs} 小时提醒</b>\n"
+                f"若云端 GPU 仍持续闲置，将在 <code>{next_dt.strftime('%H:%M')} {esc(label)}</code> 后再次提醒（继续保活不自动停卡）。",
+                reply_markup=build_main_keyboard(tunnel_active=bool((self._last_status or {}).get("http_online") or (self._last_status or {}).get("tunnel_alive"))),
             )
         elif action == "cancel":
             warn_mins = self.idle_watchdog.warn_secs // 60

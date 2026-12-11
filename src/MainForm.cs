@@ -339,6 +339,7 @@ namespace ColabControl
             _moreMenu.Items.Add("配置中转服务器与隧道模式...", null, delegate { HandleConfigureRelay(); });
             _miRelayStart = new ToolStripMenuItem("通过中转服务器一键抢卡（自动桥接）...", null, delegate { HandleStartViaRelay(); });
             _moreMenu.Items.Add(_miRelayStart);
+            _moreMenu.Items.Add("交接隧道给服务器保活（关电脑防回收）...", null, delegate { HandleHandoverTunnelToRelay(); });
             _moreMenu.Items.Add("打开服务器中转面板 (http://127.0.0.1:8787)", null, delegate { HandleOpenRelayWebPanel(); });
             _moreMenu.Items.Add(new ToolStripSeparator());
             _miGDriveStatus = new ToolStripMenuItem("查看 Google Drive 加速仓状态", null, delegate { RunNamedScript("查看 Google Drive 加速仓状态", AppPaths.SyncGDrivePs1, "-StatusOnly"); });
@@ -948,28 +949,38 @@ namespace ColabControl
                 {
                     if (hasRelay)
                     {
-                        AppendAppLog(string.Format("▸ [智能隧道] 正在快速探测中转服务器 ({0}) 隧道状态...", relay), LogFormatter.ColInfo);
-                        relayFast = await TaskRunner.ProbeRelayAsync(relay, true, 6000);
-                    }
-                    if (relayFast == null || (!relayFast.HttpOnline && !relayFast.TunnelAlive && !relayFast.TaskRunning))
-                    {
-                        AppendAppLog("▸ [智能隧道] 服务器隧道未在线，正在探测本机 Colab GPU 会话...", LogFormatter.ColInfo);
-                        localProbe = await TaskRunner.ProbeLocalColabSessionsAsync();
-                        if ((!localProbe.QuerySucceeded || !localProbe.HasGpuSession) && hasRelay && relayFast != null && relayFast.SshReachable)
+                        AppendAppLog(string.Format("▸ [智能隧道] 正在并发探测本机 Colab GPU 会话与中转服务器 ({0}) 状态...", relay), LogFormatter.ColInfo);
+                        Task<LocalColabProbeResult> tLocal = TaskRunner.ProbeLocalColabSessionsAsync();
+                        Task<RelayProbeResult> tRelay = TaskRunner.ProbeRelayStatusFastAsync(relay, true, 6000);
+                        await Task.WhenAll(tLocal, tRelay);
+                        localProbe = tLocal.Result;
+                        relayFast = tRelay.Result;
+                        if ((!localProbe.QuerySucceeded || !localProbe.HasGpuSession) &&
+                            relayFast != null && relayFast.SshReachable &&
+                            !relayFast.HttpOnline && !relayFast.TunnelAlive && !relayFast.TaskRunning)
                         {
-                            AppendAppLog(string.Format("▸ [智能隧道] 正在通过中转服务器 ({0}) 核验云端实例状态...", relay), LogFormatter.ColInfo);
+                            AppendAppLog(string.Format("▸ [智能隧道] 本机未检测到可用 GPU，正在通过中转服务器 ({0}) 核验云端状态...", relay), LogFormatter.ColInfo);
                             relayFull = await TaskRunner.ProbeRelayAsync(relay, false, 22000);
                         }
+                    }
+                    else
+                    {
+                        AppendAppLog("▸ [智能隧道] 正在探测本机 Colab GPU 会话...", LogFormatter.ColInfo);
+                        localProbe = await TaskRunner.ProbeLocalColabSessionsAsync();
                     }
                 }
                 else if (string.Equals(mode, "Relay", StringComparison.OrdinalIgnoreCase) && hasRelay)
                 {
                     AppendAppLog(string.Format("▸ [服务器桥接: {0}] 正在核验远端隧道状态...", relay), LogFormatter.ColInfo);
-                    relayFast = await TaskRunner.ProbeRelayAsync(relay, true, 6000);
+                    relayFast = await TaskRunner.ProbeRelayStatusFastAsync(relay, true, 6000);
                     if (relayFast == null || (!relayFast.HttpOnline && !relayFast.TunnelAlive && !relayFast.TaskRunning))
                     {
                         relayFull = await TaskRunner.ProbeRelayAsync(relay, false, 22000);
                     }
+                }
+                else if (string.Equals(mode, "Local", StringComparison.OrdinalIgnoreCase) && hasRelay)
+                {
+                    relayFast = await TaskRunner.ProbeRelayStatusFastAsync(relay, true, 4500);
                 }
 
                 TunnelRouteAction route = TaskRunner.DecideTunnelRoute(mode, relay, relayFast, localProbe, relayFull);
@@ -1027,6 +1038,21 @@ namespace ColabControl
                 else
                 {
                     channelLabel = "[本机直连]";
+                    bool shouldReleaseRemote = hasRelay &&
+                        (relayFast == null || relayFast.HttpOnline || relayFast.TunnelAlive);
+                    if (shouldReleaseRemote)
+                    {
+                        AppendAppLog(string.Format("▸ [本机直连] 检测到中转服务器 ({0}) 隧道可能在线，先通知其释放以防双端互踢...", relay), LogFormatter.ColInfo);
+                        bool released = await TaskRunner.ReleaseRelayRemoteTunnelAsync(relay);
+                        if (released)
+                        {
+                            AppendAppLog(string.Format("✓ [本机直连] 中转服务器 ({0}) 已释放隧道，正在优先切回电脑端直连...", relay), LogFormatter.ColSuccess);
+                        }
+                        else
+                        {
+                            AppendAppLog(string.Format("▲ [本机直连] 未能自动释放服务器 ({0}) 隧道，将继续启动本机直连（如出现断连请手动释放）。", relay), LogFormatter.ColWarn);
+                        }
+                    }
                     await TaskRunner.StopTunnelScopeAsync("bridge", null, CancellationToken.None);
                     AppendAppLog("▸ [本机直连] 正在后台静默启动 / 接管本地隧道（自动适配 [?] 孤儿 GPU，无黑窗）...", LogFormatter.ColInfo);
                     TaskRunner.StartDetachedSilentTunnel(LogFromWorker);
@@ -1283,6 +1309,74 @@ namespace ColabControl
             UpdateChannelBadge();
             string srvDesc = string.IsNullOrEmpty(_relayServer) ? "未配置（仅本机直连）" : _relayServer;
             AppendAppLog(string.Format("✓ 已保存中转与隧道配置：服务器={0} | 模式={1}", srvDesc, _tunnelMode), LogFormatter.ColSuccess);
+        }
+
+        private async void HandleHandoverTunnelToRelay()
+        {
+            if (_taskRunning || _startingTunnel)
+            {
+                AppendAppLog("▲ 当前有任务或隧道操作正在进行，请稍候。", LogFormatter.ColWarn);
+                return;
+            }
+            string relay = (_relayServer ?? "").Trim();
+            if (!TaskRunner.IsSafeSshTarget(relay))
+            {
+                AppendAppLog("▲ 尚未配置有效中转服务器，请先点击「更多工具 ▾ -> 配置中转服务器与隧道模式...」。", LogFormatter.ColWarn);
+                HandleConfigureRelay();
+                relay = (_relayServer ?? "").Trim();
+                if (!TaskRunner.IsSafeSshTarget(relay)) return;
+            }
+
+            bool hasActiveInference =
+                (_last8080 != null && _last8080.ActiveRequests > 0) ||
+                (_last18080 != null && _last18080.ActiveRequests > 0);
+            string extraWarn = hasActiveInference ? "\n\n注意：当前存在活跃推理会话，交接会中断本轮输出。" : "";
+            bool confirmed = SoftDialog.Confirm(
+                this,
+                "交接隧道给服务器 24h 保活",
+                string.Format(
+                    "将停止本机直连隧道，并立即由中转服务器 ({0}) 接管 Colab SSH 隧道持续保活，防止关电脑后云端 GPU 因空闲被回收。{1}\n\n下次重新打开电脑点「静默启动 / 重连隧道」会自动切回电脑直连。",
+                    relay, extraWarn),
+                "立即交接保活",
+                "取消",
+                SoftDialogTone.Primary);
+            if (!confirmed) return;
+
+            _startingTunnel = true;
+            _btnStartTunnel.Enabled = false;
+            try
+            {
+                AppendAppLog(string.Format("▸ [服务器保活] 正在停止本机隧道并交接给 {0} 24h 接管...", relay), LogFormatter.ColInfo);
+                await TaskRunner.StopTunnelScopeAsync("all", null, CancellationToken.None);
+                _activeTunnelChannel = "";
+                UpdateChannelBadge();
+
+                bool ok = await TaskRunner.TriggerRelayRemoteTunnelAsync(relay);
+                if (!ok)
+                {
+                    AppendAppLog(string.Format("✕ [服务器保活] 通知 {0} 接管隧道失败，请检查服务器服务状态或在手机 Telegram 点「接管隧道」。", relay), LogFormatter.ColError);
+                    return;
+                }
+
+                for (int i = 1; i <= 15; i++)
+                {
+                    await Task.Delay(1500);
+                    RelayProbeResult pr = await TaskRunner.ProbeRelayAsync(relay, true, 6000);
+                    if (pr != null && pr.HttpOnline)
+                    {
+                        AppendAppLog(string.Format("✓ [服务器保活] {0} 已成功接管 Colab 隧道（{1}）！现在可放心关闭电脑，下次开机点「静默启动 / 重连隧道」即可自动切回直连。", relay, string.IsNullOrEmpty(pr.ModelId) ? "8080 在线" : pr.ModelId), LogFormatter.ColSuccess);
+                        TriggerPortPoll();
+                        return;
+                    }
+                }
+                AppendAppLog(string.Format("● [服务器保活] 已向 {0} 下发接管指令，稍后可在手机 Telegram 点「刷新状态」确认绿灯。", relay), LogFormatter.ColInfo);
+                TriggerPortPoll();
+            }
+            finally
+            {
+                _startingTunnel = false;
+                if (!IsDisposed) _btnStartTunnel.Enabled = true;
+            }
         }
 
         private void HandleOpenRelayWebPanel()

@@ -950,7 +950,8 @@ pre{background:#111827;color:#e5e7eb;padding:14px;border-radius:10px;max-height:
 <div class="btns">
 <select id="gpu"><option value="G4">G4 (96G 推荐)</option><option value="auto">智能阶梯 (G4→H100→A100)</option><option value="H100">H100 (80G)</option><option value="A100">A100</option></select>
 <button class="primary" onclick="act('/api/start',{gpu:gpu.value})">一键抢机 + 部署 + 开隧道</button>
-<button class="blue" onclick="act('/api/tunnel',{})">仅重连隧道</button>
+<button class="blue" onclick="act('/api/tunnel',{})">接管隧道(保活)</button>
+<button onclick="act('/api/stop-tunnel',{})">释放服务器隧道</button>
 <button onclick="refresh(false)">刷新状态</button>
 <button class="danger" onclick="if(confirm('确认停止隧道并销毁云端全部 Colab 实例？')) act('/api/stop',{})">收工停卡防扣点</button>
 </div>
@@ -1093,8 +1094,25 @@ def run_web_server(args: argparse.Namespace) -> int:
                 self._send_json(200 if ok else 409, {"ok": ok, "message": msg, "error": None if ok else msg})
                 return
             if self.path == "/api/tunnel":
-                ok, msg = start_bg("重连 Colab 隧道", lambda sink: spawn_detached_tunnel(args, sink))
+                ok, msg = start_bg("接管 / 重连 Colab 隧道", lambda sink: spawn_detached_tunnel(args, sink))
                 self._send_json(200 if ok else 409, {"ok": ok, "message": msg, "error": None if ok else msg})
+                return
+            if self.path == "/api/stop-tunnel":
+                with lock:
+                    if state["running"]:
+                        msg = f"已有任务运行中: {state['task_name']}"
+                        self._send_json(409, {"ok": False, "message": msg, "error": msg})
+                        return
+                sink: List[str] = []
+                stopped = stop_local_tunnel(sink)
+                for ln in sink:
+                    state["logs"].append(ln)
+                self._send_json(200, {
+                    "ok": True,
+                    "stopped": stopped,
+                    "message": f"已释放服务器隧道（保留云端实例，清理进程组={stopped}）",
+                    "error": None,
+                })
                 return
             if self.path == "/api/stop":
                 ok, msg = start_bg("收工停卡防扣点", lambda sink: stop_all_cloud(args.session, args.colab_bin, args.proxy, sink))

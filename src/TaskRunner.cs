@@ -558,18 +558,18 @@ namespace ColabControl
                 return TunnelRouteAction.NoActiveGpu;
             }
 
-            // Auto 智能匹配
+            // Auto 智能匹配（电脑在线且可见云端 GPU 时优先切回本机直连；本机不可用再自动回退服务器桥接）
             if (hasRelay && relayFastProbe != null && relayFastProbe.TaskRunning)
             {
                 return TunnelRouteAction.WaitRelayTask;
             }
-            if (hasRelay && relayFastProbe != null && (relayFastProbe.HttpOnline || relayFastProbe.TunnelAlive))
-            {
-                return TunnelRouteAction.UseRelayExisting;
-            }
             if (localProbe != null && localProbe.QuerySucceeded && localProbe.HasGpuSession)
             {
                 return TunnelRouteAction.UseLocalDirect;
+            }
+            if (hasRelay && relayFastProbe != null && (relayFastProbe.HttpOnline || relayFastProbe.TunnelAlive))
+            {
+                return TunnelRouteAction.UseRelayExisting;
             }
             if (hasRelay && relayFullProbe != null && relayFullProbe.TaskRunning)
             {
@@ -785,6 +785,15 @@ namespace ColabControl
             return Task.Run(delegate
             {
                 RelayActionResult res = TriggerRelayRemoteActionAsync(relayServer, "/api/tunnel", "{}", 14000).GetAwaiter().GetResult();
+                return res.Ok;
+            });
+        }
+
+        public static Task<bool> ReleaseRelayRemoteTunnelAsync(string relayServer)
+        {
+            return Task.Run(delegate
+            {
+                RelayActionResult res = TriggerRelayRemoteActionAsync(relayServer, "/api/stop-tunnel", "{}", 10000).GetAwaiter().GetResult();
                 return res.Ok;
             });
         }

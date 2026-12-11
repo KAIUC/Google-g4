@@ -1680,7 +1680,7 @@ namespace ColabControl
             Controls.Add(lblTitle);
 
             Label lblDesc = new Label();
-            lblDesc.Text = "Auto 智能模式会自动检测服务器中转隧道与本机 Colab 会话：服务器已在线则优先走桥接（零互踢），否则自动本机直连并接管 [?] 孤儿显卡。";
+            lblDesc.Text = "Auto 智能模式：电脑在线且可见云端 GPU 时优先切回本机直连（自动通知服务器释放隧道防互踢）；若本机直连不可用则自动回退桥接服务器。";
             lblDesc.Font = descFont;
             lblDesc.ForeColor = UiTheme.SecondaryText;
             lblDesc.MaximumSize = new Size(innerW, 0);
@@ -1719,7 +1719,7 @@ namespace ColabControl
             _cmbMode.Font = new Font("Microsoft YaHei UI", 8.8f);
             _cmbMode.SetItems(new string[]
             {
-                "Auto（智能匹配 · 优先复用服务器桥接，零互踢）",
+                "Auto（优先电脑直连 · 自动释放服务器隧道 / 断连兜底桥接）",
                 "Relay（强制服务器桥接 · 8080 / 18080 / 8787）",
                 "Local（强制本机直连 · 仅走本机 Colab CLI）"
             });
