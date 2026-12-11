@@ -1,0 +1,130 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "colab-g4-llama/Cyber-Frost-35B",
+  "compaction": {
+    "auto": true,
+    "background": true,
+    "keep": {
+      "tokens": 24000
+    },
+    "buffer": "55%"
+  },
+  "provider": {
+    "colab-g4-llama": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Colab G4 Primary (Infernix / SGLang / llama.cpp)",
+      "options": {
+        "baseURL": "http://127.0.0.1:8080/v1",
+        "apiKey": "sk-local"
+      },
+      "models": {
+        "Cyber-Frost-35B": {
+          "name": "Cyber-Frost-35B (NVFP4 DFlash2)",
+          "reasoning": true,
+          "temperature": true,
+          "tool_call": true,
+          "attachment": true,
+          "modalities": {
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ]
+          },
+          "interleaved": {
+            "field": "reasoning_content"
+          },
+          "limit": {
+            "context": 262144,
+            "output": 32768
+          },
+          "variants": {
+            "low": {
+              "reasoningEffort": "low"
+            },
+            "medium": {
+              "disabled": true
+            },
+            "high": {
+              "reasoningEffort": "high"
+            },
+            "xhigh": {
+              "reasoningEffort": "xhigh"
+            }
+          }
+        }
+      }
+    },
+    "colab-g4-infernix": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Colab G4 Secondary (Dual-Mode Infernix)",
+      "options": {
+        "baseURL": "http://127.0.0.1:18080/v1",
+        "apiKey": "sk-local"
+      },
+      "models": {
+        "Qwen4-35B-A3B-Heretic-NVFP4": {
+          "name": "Qwen4-35B-A3B-Heretic-NVFP4 (Vision 512K)",
+          "reasoning": true,
+          "temperature": true,
+          "tool_call": true,
+          "attachment": true,
+          "modalities": {
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ]
+          },
+          "interleaved": {
+            "field": "reasoning_content"
+          },
+          "limit": {
+            "context": 524288,
+            "output": 32768
+          },
+          "variants": {
+            "low": {
+              "reasoningEffort": "low"
+            },
+            "high": {
+              "reasoningEffort": "high"
+            },
+            "xhigh": {
+              "reasoningEffort": "xhigh"
+            }
+          }
+        }
+      }
+    }
+  },
+  "default_agent": "build",
+  "agent": {
+    "build": {
+      "variant": "xhigh"
+    },
+    "colab-analysis": {
+      "description": "Inspect local project files and propose reviewed edits (asks before edit/bash).",
+      "mode": "primary",
+      "permission": {
+        "*": "deny",
+        "read": {
+          "*": "allow",
+          "*.env": "ask",
+          "*.env.*": "ask"
+        },
+        "glob": "allow",
+        "grep": "allow",
+        "list": "allow",
+        "edit": "ask",
+        "bash": "ask",
+        "question": "allow",
+        "skill": "allow"
+      }
+    }
+  }
+}

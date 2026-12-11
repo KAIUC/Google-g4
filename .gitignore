@@ -1,0 +1,21 @@
+# 运行态与本机敏感配置（严禁入库）
+colab-tools/colab-control-ui.ini
+colab-tools/colab_ssh.cfg
+colab-tools/tunnel.log
+colab-tools/tunnel.log.*
+colab-tools/tunnel.pid
+rclone.conf
+*.env
+.env.*
+
+# 备份与临时编译产物
+archive-bak/
+**/*.bak
+**/*.pre-*.bak
+**/__pycache__/
+*.pyc
+
+# 大体积软件产物通过 GitHub Release 分发（仓库仅保留 .sha256）
+dist/*.exe
+dist/*.sha256
+colab-tools/cache/*.tar.gz
