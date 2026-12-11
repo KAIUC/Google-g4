@@ -1,0 +1,21 @@
+[Unit]
+Description=Google-g4 Telegram Bot Controller (Mobile One-Tap GPU Relay)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 请将下面的 <USER> 和 /opt/Google-g4 替换为你的实际用户名和仓库路径
+User=<USER>
+WorkingDirectory=/opt/Google-g4
+# 建议将敏感凭据存放在 600 权限的独立文件（示例内容）：
+#   TG_BOT_TOKEN=123456:ABC-DEF...
+#   TG_ALLOWED_CHAT_IDS=123456789
+EnvironmentFile=/etc/google-g4-tgbot.env
+# 默认推理隧道仅绑 127.0.0.1:8080（如需 Tailscale 直连，可将 --bind 改为 100.x.y.z）
+ExecStart=/usr/bin/python3 /opt/Google-g4/linux-relay/tg_bot.py --session colab-llm --bind 127.0.0.1 --local-port 8080 --remote-port 18081
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -38,9 +38,10 @@ Google-g4/
 │   └── AGENTS.example.md              # 工作区指令示例
 ├── linux-relay/                       # Linux VPS / 飞牛 NAS 中转一键抢机 + 桥接模块
 │   ├── colab_relay.py                 # 零依赖服务端控制器（start/tunnel/status/stop/web）
+│   ├── tg_bot.py                      # 零依赖 Telegram 机器人（手机一键抢卡/进度推送/停卡）
 │   ├── client-bridge.ps1              # Windows 电脑端一键自愈桥接脚本（8080 + 8787）
-│   ├── systemd/                       # systemd 持久化服务模板
-│   └── README.md                      # 服务器部署与 SSH/Tailscale 桥接完整教程
+│   ├── systemd/                       # systemd 持久化服务模板（tunnel / web / tgbot）
+│   └── README.md                      # 服务器部署、电报遥控与 SSH/Tailscale 桥接教程
 └── colab-tools/
     ├── colab-env.ps1                  # 公共辅助库（清代理防 403、重试、单实例隧道管理）
     ├── start-colab-cyberfrost-infernix.ps1  # 主力 G4 Infernix 一键部署脚本
@@ -146,6 +147,7 @@ Get-FileHash .\colab-tools\cache\flashinfer-sm120a-cache.tar.gz -Algorithm SHA25
 如果你有一台海外 Linux VPS（推荐美东/欧洲节点）或常驻 NAS，可将抢机、部署与 Colab 隧道托管在服务器上，再通过 SSH 加密转发或 Tailscale 内网安全桥接到你的电脑（多台设备共享、免本地代理折腾、极少断流）：
 
 - 服务端控制与网页控制台：`linux-relay/colab_relay.py`（零第三方依赖，100% 复用 `colab-tools/remote_deploy_cyberfrost_infernix.py`）
+- 手机电报一键抢卡机器人：`linux-relay/tg_bot.py`（Long Polling 零端口暴露 + 强制 Chat ID 白名单 + 进度推送 + 停卡二次确认）
 - Windows 电脑端一键桥接：`linux-relay/client-bridge.ps1`
 - 完整搭建与 `systemd` 教程见 **[linux-relay/README.md](linux-relay/README.md)**
 

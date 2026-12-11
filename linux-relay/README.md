@@ -98,7 +98,41 @@ python3 linux-relay/colab_relay.py bridge-cmd --server-hint user@your-vps-ip
 
 ---
 
-## 四、`systemd` 开机常驻托管（可选）
+## 四、Telegram 电报机器人手机一键抢卡（免开公网端口 · 强烈推荐）
+
+`linux-relay/tg_bot.py` 采用 **Long Polling 主动出站轮询**，服务器**无需开放任何公网端口、无需域名、手机也不用开 Tailscale**，即可在 Telegram 聊天窗一键抢 G4、实时收进度推送、查显存/余额与收工停卡。
+
+### 1. 准备 Bot Token 与个人 Chat ID
+1. 在 Telegram 找 `@BotFather` 发送 `/newbot`，按提示起名拿到 `TG_BOT_TOKEN`。
+2. 在 Telegram 找 `@userinfobot` 发送任意消息，拿到你自己的纯数字 `Id`（作为 `TG_ALLOWED_CHAT_IDS` 白名单；**机器人强制开启白名单校验，只响应你本人，其他任何人消息一律忽略**）。
+
+### 2. 前台快速启动测试
+```bash
+cd /opt/Google-g4
+export TG_BOT_TOKEN="你的BotToken"
+export TG_ALLOWED_CHAT_IDS="你的数字ChatID"
+# 若本地 NAS 需走代理连 Telegram API，可追加: export TG_PROXY="http://127.0.0.1:7890"
+python3 linux-relay/tg_bot.py --bind 127.0.0.1 --local-port 8080
+```
+启动后在手机给机器人发送 `/menu` 即可弹出内联控制按钮（`🚀 抢 G4 满血部署` / `⚡ 智能阶梯` / `📊 查显存与余额` / `🔌 仅重连隧道` / `🛑 收工停卡防扣点` 带二次确认）。
+
+### 3. `systemd` 后台开机常驻（推荐）
+```bash
+sudo tee /etc/google-g4-tgbot.env >/dev/null <<'EOF'
+TG_BOT_TOKEN=你的BotToken
+TG_ALLOWED_CHAT_IDS=你的数字ChatID
+EOF
+sudo chmod 600 /etc/google-g4-tgbot.env
+
+sudo cp /opt/Google-g4/linux-relay/systemd/colab-relay-tgbot.service /etc/systemd/system/
+# 编辑其中的 User= 与 WorkingDirectory=（若电脑端走 Tailscale 直连，将 --bind 改为 100.x.y.z）
+sudo systemctl daemon-reload
+sudo systemctl enable --now colab-relay-tgbot
+```
+
+---
+
+## 五、`systemd` Web 控制台常驻托管（可选）
 
 ```bash
 sudo cp /opt/Google-g4/linux-relay/systemd/colab-relay-web.service /etc/systemd/system/
