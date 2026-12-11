@@ -1630,4 +1630,243 @@ namespace ColabControl
             return false;
         }
     }
+
+    internal sealed class RelayConfigDialog : Form
+    {
+        private const int CS_DROPSHADOW = 0x00020000;
+        private readonly TextBox _txtServer;
+        private readonly SoftSelect _cmbMode;
+        private bool _dwmRounded;
+        private bool _dragging;
+        private Point _dragStart;
+        private int _headerHeight;
+
+        private RelayConfigDialog(string currentServer, string currentMode)
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.CenterParent;
+            ShowInTaskbar = false;
+            MinimizeBox = false;
+            MaximizeBox = false;
+            BackColor = UiTheme.Surface;
+            ForeColor = UiTheme.Text;
+            DoubleBuffered = true;
+            KeyPreview = true;
+
+            float scale = 1f;
+            using (Graphics g = Graphics.FromHwnd(IntPtr.Zero))
+            {
+                scale = Math.Max(1f, g.DpiX / 96f);
+            }
+
+            int dialogW = (int)Math.Round(468 * scale);
+            int padX = (int)Math.Round(22 * scale);
+            int padTop = (int)Math.Round(18 * scale);
+            int innerW = dialogW - padX * 2;
+            int footerH = (int)Math.Round(56 * scale);
+            int btnH = (int)Math.Round(32 * scale);
+
+            Font titleFont = new Font("Microsoft YaHei UI", 11f, FontStyle.Bold);
+            Font descFont = new Font("Microsoft YaHei UI", 8.6f);
+            Font labelFont = new Font("Microsoft YaHei UI", 8.8f, FontStyle.Bold);
+            Font inputFont = new Font("Consolas", 9.5f);
+
+            Label lblTitle = new Label();
+            lblTitle.Text = "中转服务器与隧道连接模式";
+            lblTitle.Font = titleFont;
+            lblTitle.ForeColor = UiTheme.Text;
+            lblTitle.AutoSize = true;
+            lblTitle.Location = new Point(padX, padTop);
+            Controls.Add(lblTitle);
+
+            Label lblDesc = new Label();
+            lblDesc.Text = "Auto 智能模式会自动检测服务器中转隧道与本机 Colab 会话：服务器已在线则优先走桥接（零互踢），否则自动本机直连并接管 [?] 孤儿显卡。";
+            lblDesc.Font = descFont;
+            lblDesc.ForeColor = UiTheme.SecondaryText;
+            lblDesc.MaximumSize = new Size(innerW, 0);
+            lblDesc.AutoSize = true;
+            lblDesc.Location = new Point(padX, lblTitle.Bottom + (int)Math.Round(6 * scale));
+            Controls.Add(lblDesc);
+
+            int ySrvLbl = lblDesc.Bottom + (int)Math.Round(14 * scale);
+            Label lblSrv = new Label();
+            lblSrv.Text = "中转服务器 SSH 别名或 user@host（如 vps1，留空仅本机直连）";
+            lblSrv.Font = labelFont;
+            lblSrv.ForeColor = UiTheme.Text;
+            lblSrv.AutoSize = true;
+            lblSrv.Location = new Point(padX, ySrvLbl);
+            Controls.Add(lblSrv);
+
+            _txtServer = new TextBox();
+            _txtServer.Font = inputFont;
+            _txtServer.BorderStyle = BorderStyle.FixedSingle;
+            _txtServer.BackColor = UiTheme.Log;
+            _txtServer.ForeColor = UiTheme.Text;
+            _txtServer.Text = currentServer ?? "";
+            _txtServer.SetBounds(padX, lblSrv.Bottom + (int)Math.Round(5 * scale), innerW, (int)Math.Round(26 * scale));
+            Controls.Add(_txtServer);
+
+            int yModeLbl = _txtServer.Bottom + (int)Math.Round(12 * scale);
+            Label lblMode = new Label();
+            lblMode.Text = "静默启动 / 重连隧道模式";
+            lblMode.Font = labelFont;
+            lblMode.ForeColor = UiTheme.Text;
+            lblMode.AutoSize = true;
+            lblMode.Location = new Point(padX, yModeLbl);
+            Controls.Add(lblMode);
+
+            _cmbMode = new SoftSelect();
+            _cmbMode.Font = new Font("Microsoft YaHei UI", 8.8f);
+            _cmbMode.SetItems(new string[]
+            {
+                "Auto（智能匹配 · 优先复用服务器桥接，零互踢）",
+                "Relay（强制服务器桥接 · 8080 / 18080 / 8787）",
+                "Local（强制本机直连 · 仅走本机 Colab CLI）"
+            });
+            _cmbMode.SetBounds(padX, lblMode.Bottom + (int)Math.Round(5 * scale), innerW, (int)Math.Round(30 * scale));
+            if (string.Equals(currentMode, "Relay", StringComparison.OrdinalIgnoreCase)) _cmbMode.SelectedIndex = 1;
+            else if (string.Equals(currentMode, "Local", StringComparison.OrdinalIgnoreCase)) _cmbMode.SelectedIndex = 2;
+            else _cmbMode.SelectedIndex = 0;
+            Controls.Add(_cmbMode);
+
+            _headerHeight = _cmbMode.Bottom + (int)Math.Round(18 * scale);
+            ClientSize = new Size(dialogW, _headerHeight + footerH);
+
+            Panel footer = new Panel();
+            footer.Dock = DockStyle.Bottom;
+            footer.Height = footerH;
+            footer.BackColor = UiTheme.Log;
+            footer.Paint += delegate(object s, PaintEventArgs pe)
+            {
+                using (Pen pen = new Pen(UiTheme.Border, 1f))
+                {
+                    pe.Graphics.DrawLine(pen, 0, 0, footer.Width, 0);
+                }
+            };
+            Controls.Add(footer);
+
+            SoftButton btnSave = new SoftButton(UiTheme.Blue, UiTheme.BlueHover, Color.White, false);
+            btnSave.Text = "保存配置";
+            btnSave.Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold);
+            btnSave.Cursor = Cursors.Hand;
+            btnSave.DialogResult = DialogResult.OK;
+
+            SoftButton btnCancel = new SoftButton(Color.White, UiTheme.SubtleHover, UiTheme.Text, false);
+            btnCancel.Text = "取消";
+            btnCancel.Font = new Font("Microsoft YaHei UI", 9f);
+            btnCancel.Cursor = Cursors.Hand;
+            btnCancel.DialogResult = DialogResult.Cancel;
+
+            SoftButton btnClear = new SoftButton(Color.White, UiTheme.SubtleHover, UiTheme.SecondaryText, false);
+            btnClear.Text = "清空";
+            btnClear.Font = new Font("Microsoft YaHei UI", 9f);
+            btnClear.Cursor = Cursors.Hand;
+            btnClear.Click += delegate
+            {
+                _txtServer.Text = "";
+                _cmbMode.SelectedIndex = 0;
+            };
+
+            int btnW = (int)Math.Round(90 * scale);
+            int clearW = (int)Math.Round(70 * scale);
+            int btnGap = (int)Math.Round(10 * scale);
+            int btnY = (footerH - btnH) / 2;
+
+            btnSave.Size = new Size(btnW, btnH);
+            btnSave.Location = new Point(dialogW - padX - btnW, btnY);
+            btnCancel.Size = new Size(btnW, btnH);
+            btnCancel.Location = new Point(btnSave.Left - btnGap - btnW, btnY);
+            btnClear.Size = new Size(clearW, btnH);
+            btnClear.Location = new Point(padX, btnY);
+
+            footer.Controls.Add(btnClear);
+            footer.Controls.Add(btnCancel);
+            footer.Controls.Add(btnSave);
+
+            AcceptButton = btnSave;
+            CancelButton = btnCancel;
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ClassStyle |= CS_DROPSHADOW;
+                return cp;
+            }
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            _dwmRounded = UiTheme.ApplyRoundedPopup(Handle, UiTheme.PopupBorder);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            if (!_dwmRounded)
+            {
+                using (Pen border = new Pen(UiTheme.PopupBorder, 1f))
+                {
+                    e.Graphics.DrawRectangle(border, 0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
+                }
+            }
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button == MouseButtons.Left && e.Y < _headerHeight)
+            {
+                _dragging = true;
+                _dragStart = e.Location;
+            }
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (_dragging)
+            {
+                Location = new Point(Left + e.X - _dragStart.X, Top + e.Y - _dragStart.Y);
+            }
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            _dragging = false;
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Escape)
+            {
+                DialogResult = DialogResult.Cancel;
+                Close();
+                return;
+            }
+            base.OnKeyDown(e);
+        }
+
+        internal static bool Edit(IWin32Window owner, string currentServer, string currentMode, out string newServer, out string newMode)
+        {
+            newServer = currentServer ?? "";
+            newMode = string.IsNullOrEmpty(currentMode) ? "Auto" : currentMode;
+            using (RelayConfigDialog dlg = new RelayConfigDialog(currentServer, currentMode))
+            {
+                if (dlg.ShowDialog(owner) == DialogResult.OK)
+                {
+                    newServer = (dlg._txtServer.Text ?? "").Trim();
+                    if (dlg._cmbMode.SelectedIndex == 1) newMode = "Relay";
+                    else if (dlg._cmbMode.SelectedIndex == 2) newMode = "Local";
+                    else newMode = "Auto";
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
 }

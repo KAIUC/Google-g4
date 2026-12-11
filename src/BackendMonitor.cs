@@ -728,6 +728,11 @@ namespace ColabControl
 
                 if (!File.Exists(AppPaths.ColabExe))
                 {
+                    if (TrySupplementFromLocalRelay8787(cs))
+                    {
+                        cs.QuerySucceeded = true;
+                        return cs;
+                    }
                     cs.ErrorMessage = "未找到 colab.exe";
                     cs.SessionSummary = "未安装 Colab CLI";
                     return cs;
@@ -738,6 +743,11 @@ namespace ColabControl
 
                 if (string.IsNullOrEmpty(sessOut) && string.IsNullOrEmpty(usageOut))
                 {
+                    if (TrySupplementFromLocalRelay8787(cs))
+                    {
+                        cs.QuerySucceeded = true;
+                        return cs;
+                    }
                     cs.ErrorMessage = "Colab 查询超时或网络闪断";
                     cs.SessionSummary = "查询失败（可重试）";
                     return cs;
@@ -792,12 +802,158 @@ namespace ColabControl
                     }
                 }
 
-                if (cs.ActiveAssignments > 0 && !string.IsNullOrEmpty(cs.SessionName))
+                bool isOrphanSession = string.Equals(cs.SessionName, "?", StringComparison.Ordinal);
+                if (cs.ActiveAssignments > 0 && !string.IsNullOrEmpty(cs.SessionName) && !isOrphanSession)
                 {
                     QueryCloudHardwareSync(cs.SessionName, cs);
                 }
+
+                if (isOrphanSession || !cs.HasHardware || cs.ActiveAssignments == 0)
+                {
+                    TrySupplementFromLocalRelay8787(cs);
+                }
                 return cs;
             });
+        }
+
+        private static bool TrySupplementFromLocalRelay8787(CloudStatusSnapshot cs)
+        {
+            if (cs == null) return false;
+            if (!TaskRunner.IsLocalTcpPortListening(8787, 120)) return false;
+            string json = HttpGetLocal("http://127.0.0.1:8787/api/status?skip_cloud=0", 12000);
+            if (string.IsNullOrEmpty(json)) return false;
+            return ApplyRelayStatusJsonToCloudSnapshot(json, cs);
+        }
+
+        internal static bool ApplyRelayStatusJsonToCloudSnapshot(string json, CloudStatusSnapshot cs)
+        {
+            if (string.IsNullOrEmpty(json) || cs == null) return false;
+            bool updated = false;
+
+            Match mAct = Regex.Match(json, "\"active_assignments\"\\s*:\\s*(\\d+)");
+            int act;
+            if (mAct.Success && int.TryParse(mAct.Groups[1].Value, out act))
+            {
+                if (act > 0 || cs.ActiveAssignments <= 0)
+                {
+                    cs.ActiveAssignments = act;
+                    updated = true;
+                }
+            }
+
+            Match mBal = Regex.Match(json, "\"balance\"\\s*:\\s*\"([^\"]+)\"");
+            if (mBal.Success && !string.IsNullOrWhiteSpace(mBal.Groups[1].Value))
+            {
+                cs.BalanceText = mBal.Groups[1].Value.Trim().Replace(" compute units", " CU");
+                updated = true;
+            }
+
+            Match mRate = Regex.Match(json, "\"usage_rate\"\\s*:\\s*\"([^\"]+)\"");
+            if (mRate.Success && !string.IsNullOrWhiteSpace(mRate.Groups[1].Value))
+            {
+                cs.BurnRateText = mRate.Groups[1].Value.Trim();
+                updated = true;
+            }
+
+            Match mSessions = Regex.Match(json, "\"cloud_sessions\"\\s*:\\s*\\[([\\s\\S]*?)\\]");
+            if (mSessions.Success)
+            {
+                List<string> sessObjs = SplitTopLevelObjects(mSessions.Groups[1].Value);
+                string pickedObj = null;
+                for (int i = 0; i < sessObjs.Count; i++)
+                {
+                    if (Regex.IsMatch(sessObjs[i], "\"is_gpu\"\\s*:\\s*true", RegexOptions.IgnoreCase))
+                    {
+                        pickedObj = sessObjs[i];
+                        break;
+                    }
+                }
+                if (pickedObj == null && sessObjs.Count > 0) pickedObj = sessObjs[0];
+
+                if (!string.IsNullOrEmpty(pickedObj))
+                {
+                    Match mName = Regex.Match(pickedObj, "\"name\"\\s*:\\s*\"([^\"]+)\"");
+                    Match mEp = Regex.Match(pickedObj, "\"endpoint\"\\s*:\\s*\"([^\"]+)\"");
+                    Match mHw = Regex.Match(pickedObj, "\"hardware\"\\s*:\\s*\"([^\"]+)\"");
+                    Match mVar = Regex.Match(pickedObj, "\"variant\"\\s*:\\s*\"([^\"]+)\"");
+
+                    string sName = mName.Success ? mName.Groups[1].Value.Trim() : "";
+                    string sEp = mEp.Success ? mEp.Groups[1].Value.Trim() : "";
+                    string sHw = mHw.Success ? mHw.Groups[1].Value.Trim() : "";
+                    string sVar = mVar.Success ? mVar.Groups[1].Value.Trim() : "";
+
+                    if (!string.IsNullOrEmpty(sName) && (string.IsNullOrEmpty(cs.SessionName) || cs.SessionName == "?" || sName != "?"))
+                    {
+                        cs.SessionName = sName;
+                    }
+                    if (!string.IsNullOrEmpty(sHw)) cs.HardwareName = sHw;
+                    if (!string.IsNullOrEmpty(sEp))
+                    {
+                        cs.InstanceId = sEp;
+                        Match mZone = Regex.Match(sEp, @"gpu-[a-z0-9]+-[a-z0-9]+-([a-z0-9]+)-[a-z0-9]+", RegexOptions.IgnoreCase);
+                        if (mZone.Success) cs.RegionLabel = ResolveZoneLabel(mZone.Groups[1].Value);
+                    }
+                    if (!string.IsNullOrEmpty(sName) && !string.IsNullOrEmpty(sHw))
+                    {
+                        string vPart = string.IsNullOrEmpty(sVar) ? "" : (" " + sVar);
+                        cs.CompactSessionLabel = string.Format("{0} · {1}{2}", sName, sHw, vPart);
+                        cs.SessionSummary = string.Format("[{0}] {1} | Hardware: {2} | Variant: {3}", sName, sEp, sHw, sVar);
+                        updated = true;
+                    }
+                }
+            }
+
+            if (cs.ActiveAssignments == 0 && (string.IsNullOrEmpty(cs.SessionSummary) || cs.SessionSummary == "查询中..." || cs.SessionSummary == "查询失败（可重试）"))
+            {
+                cs.SessionSummary = "无运行中云端实例（0 扣点）";
+                cs.CompactSessionLabel = cs.SessionSummary;
+                updated = true;
+            }
+
+            Match mVram = Regex.Match(json, "\"vram\"\\s*:\\s*\"([^\"]+)\"");
+            if (mVram.Success && !string.IsNullOrWhiteSpace(mVram.Groups[1].Value))
+            {
+                string[] parts = mVram.Groups[1].Value.Split(',');
+                if (parts.Length >= 3)
+                {
+                    cs.GpuName = parts[0].Trim();
+                    double vUsed = ParseLeadingNumber(parts[1]);
+                    double vTot = ParseLeadingNumber(parts[2]);
+                    if (vTot > 0)
+                    {
+                        cs.VramUsedMib = vUsed;
+                        cs.VramTotalMib = vTot;
+                        cs.HasHardware = true;
+                        updated = true;
+                    }
+                    if (parts.Length >= 4)
+                    {
+                        cs.GpuUtilPercent = (int)Math.Round(ParseLeadingNumber(parts[3]));
+                    }
+                }
+            }
+
+            Match mRam = Regex.Match(json, "\"ram_avail_gib\"\\s*:\\s*([0-9]+(?:\\.[0-9]+)?)");
+            double ramAvail;
+            if (mRam.Success && double.TryParse(mRam.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out ramAvail))
+            {
+                cs.RamAvailGib = ramAvail;
+                updated = true;
+            }
+
+            return updated;
+        }
+
+        private static double ParseLeadingNumber(string text)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return 0.0;
+            Match m = Regex.Match(text, @"([0-9]+(?:\.[0-9]+)?)");
+            double val;
+            if (m.Success && double.TryParse(m.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out val))
+            {
+                return val;
+            }
+            return 0.0;
         }
 
         private static void ParseSessionDetails(string rawLine, CloudStatusSnapshot cs)

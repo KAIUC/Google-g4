@@ -22,7 +22,8 @@
   - 自动检测本机 `rclone.conf`，优先从 Google Drive 内网直拉预转换 `.infernix` / `.ngram` 与预编译包（缺则自动回退 HF 私有仓或源仓自动转换），部署结束自动销毁云端临时凭据。
 - **ColabControl 桌面控制台（原生 WinForms / .NET 4.x 零额外依赖）**：
   - 实时吞吐折线图、真实缓存命中率、Infernix `/slots` 实时上下文监测与 ≥100K `/compact` 提醒。
-  - 一键开机部署、静默无窗隧道、切换后端、Google Drive 同步/状态/OAuth 续期、收工停卡防扣点。
+  - **智能双端隧道联动（`Auto` / `Relay` / `Local`）**：点击「静默启动 / 重连隧道」自动探测服务器中转隧道与本机 Colab 会话（自动接管 `[?]` 孤儿 GPU、防本机与服务器互踢、同步监听 `8080` / `18080` 双端口），顶部常驻通道徽章，且在活跃推理时二次确认防误断。
+  - 一键开机部署、静默无窗隧道/桥接、切换后端、Google Drive 同步/状态/OAuth 续期、收工停卡防扣点。
 
 ---
 
@@ -39,7 +40,7 @@ Google-g4/
 ├── linux-relay/                       # Linux VPS / 飞牛 NAS 中转一键抢机 + 桥接模块
 │   ├── colab_relay.py                 # 零依赖服务端控制器（start/tunnel/status/stop/web）
 │   ├── tg_bot.py                      # 零依赖 Telegram 机器人（手机一键抢卡/进度推送/停卡）
-│   ├── client-bridge.ps1              # Windows 电脑端一键自愈桥接脚本（8080 + 8787）
+│   ├── client-bridge.ps1              # Windows 电脑端一键自愈桥接脚本（8080 + 18080 + 8787）
 │   ├── systemd/                       # systemd 持久化服务模板（tunnel / web / tgbot）
 │   └── README.md                      # 服务器部署、电报遥控与 SSH/Tailscale 桥接教程
 └── colab-tools/
@@ -71,7 +72,7 @@ Google-g4/
 
 | 产物文件 | 大小 | 放置位置 | 用途 |
 | :--- | :--- | :--- | :--- |
-| `ColabControl.exe` | ~143 KB | `dist/ColabControl.exe` | 免编译直接运行的 Windows 算力控制台 |
+| `ColabControl.exe` | ~165 KB | `dist/ColabControl.exe` | 免编译直接运行的 Windows 算力控制台（含智能中转联动） |
 | `infernix-serve-sm120a.tar.gz` | ~354 MB | `colab-tools/cache/` | Blackwell (`sm_120a`) 预编译 Infernix 引擎，省去每次 ~8 分钟云端编译 |
 | `flashinfer-sm120a-cache.tar.gz` | ~28 MB | `colab-tools/cache/` | SGLang Blackwell FlashInfer 算子缓存包 |
 | `*.sha256` | <1 KB | 对应同目录 | 完整性校验文件 |
@@ -148,7 +149,8 @@ Get-FileHash .\colab-tools\cache\flashinfer-sm120a-cache.tar.gz -Algorithm SHA25
 
 - 服务端控制与网页控制台：`linux-relay/colab_relay.py`（零第三方依赖，100% 复用 `colab-tools/remote_deploy_cyberfrost_infernix.py`）
 - 手机电报一键抢卡机器人：`linux-relay/tg_bot.py`（Long Polling 零端口暴露 + 强制 Chat ID 白名单 + 进度推送 + 停卡二次确认）
-- Windows 电脑端一键桥接：`linux-relay/client-bridge.ps1`
+- Windows 电脑端一键桥接：`linux-relay/client-bridge.ps1`（支持 `8080` + `18080` + `8787` 双端口映射，并自动遵循 `~/.ssh/config` 端口）
+- 桌面控制台零命令联动：在 `ColabControl.exe` 中点击 **「更多工具 ▾ → 配置中转服务器与隧道模式...」** 填入 SSH 别名（如 `vps1`，模式默认 `Auto`），之后无论手机电报、服务器还是本机网页端抢到卡，点 **「静默启动 / 重连隧道」** 均可自动匹配最优通道无窗接通
 - 完整搭建与 `systemd` 教程见 **[linux-relay/README.md](linux-relay/README.md)**
 
 ---

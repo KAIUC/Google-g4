@@ -12,7 +12,7 @@
 ```text
 你的 Windows/macOS 电脑 (OpenCode -> http://127.0.0.1:8080/v1)
    ▲  桥接二选一：
-   │  A. 运行 client-bridge.ps1（SSH 一键同时映射 8080 推理 + 8787 网页控制台）
+   │  A. 在 ColabControl.exe 配置中转别名点击「静默启动 / 重连隧道」（或运行 client-bridge.ps1 映射 8080 + 18080 + 8787）
    │  B. Tailscale / WireGuard 私人内网直连（连本地转发命令都省）
    ▼
 Linux 中转服务器 (VPS / 飞牛 NAS)
@@ -76,16 +76,21 @@ python3 linux-relay/colab_relay.py bridge-cmd --server-hint user@your-vps-ip
 
 ## 三、桥接到你的本地电脑
 
-### 方式 A：Windows 一键自愈桥接（最安全，服务器不暴露任何额外端口）
+### 方式 A：桌面控制台自动联动 / Windows 一键自愈桥接（最安全，服务器不暴露任何额外端口）
 1. 在服务器上启用轻量 Web 面板（或配好 `systemd/colab-relay-web.service`）：
    ```bash
    python3 linux-relay/colab_relay.py web --web-bind 127.0.0.1 --web-port 8787
    ```
-2. 在你的 Windows 电脑运行（加 `-OpenWeb` 可自动弹出网页控制台点“一键抢机”）：
+2. **推荐（桌面控制台零命令联动）**：
+   - 在本机 `%USERPROFILE%\.ssh\config` 配置服务器免密别名（如 `Host vps1`）；
+   - 打开 `ColabControl.exe`，点击 **「更多工具 ▾ → 配置中转服务器与隧道模式...」** 填入别名并保持 **`Auto` 智能匹配**；
+   - 手机在 Telegram 抢卡成功后，电脑端直接点击 **「静默启动 / 重连隧道」**，程序会自动识别服务器已在线并无窗静默桥接 `8080` / `18080` / `8787`（绝不踢断服务器隧道），同时在顶部常驻显示 `通道: 桥接 <别名>` 与云端显存。
+3. **命令行方式（无需启动桌面控制台）**：
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File .\linux-relay\client-bridge.ps1 -Server "user@your-vps-ip" -OpenWeb
    ```
-3. 浏览器打开 `http://127.0.0.1:8787` 点 **「一键抢机 + 部署 + 开隧道」**，就绪后你电脑的 OpenCode 直接连 `http://127.0.0.1:8080/v1` 即可，配置一行不用改！
+   - `client-bridge.ps1` 默认同时转发 `8080` + `18080` + `8787`，且 `-SshPort` 默认为 `0`（自动沿用 `~/.ssh/config` 端口，未配置时默认 `22`）。
+4. 浏览器打开 `http://127.0.0.1:8787`（或在手机 Telegram）点 **「一键抢机 + 部署 + 开隧道」**，就绪后你电脑的 OpenCode 直接连 `http://127.0.0.1:8080/v1` 即可，配置一行不用改！
 
 ### 方式 B：Tailscale / WireGuard 私人内网直连（免跑本地转发）
 1. 服务器端隧道与 Web 面板显式绑定 Tailscale 内网 IP（**绑定非环回地址时必须设置 `--token`**）：

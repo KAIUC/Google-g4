@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -9,6 +10,41 @@ using System.Threading.Tasks;
 
 namespace ColabControl
 {
+    internal sealed class RelayProbeResult
+    {
+        public bool SshReachable;
+        public bool ApiReachable;
+        public bool HttpOnline;
+        public bool TaskRunning;
+        public string TaskName = "";
+        public bool TunnelAlive;
+        public bool Remote8080Online;
+        public bool Remote18080Online;
+        public int ActiveAssignments = -1;
+        public string ModelId = "";
+        public string RawStatusJson = "";
+        public string Error = "";
+    }
+
+    internal sealed class LocalColabProbeResult
+    {
+        public bool QuerySucceeded;
+        public bool HasGpuSession;
+        public bool HasCpuOnly;
+        public string Summary = "";
+        public string Error = "";
+    }
+
+    internal enum TunnelRouteAction
+    {
+        UseRelayExisting,
+        UseRelayStartRemote,
+        UseLocalDirect,
+        WaitRelayTask,
+        NoActiveGpu,
+        ConfigMissing
+    }
+
     internal static class TaskRunner
     {
         private const int SW_RESTORE = 9;
@@ -110,13 +146,380 @@ namespace ColabControl
 
         public static Task<int> StopLocalTunnelOnlyAsync(Action<string, bool> onOutput, CancellationToken ct)
         {
+            return StopTunnelScopeAsync("all", onOutput, ct);
+        }
+
+        public static Task<int> StopTunnelScopeAsync(string scope, Action<string, bool> onOutput, CancellationToken ct)
+        {
+            string normScope = "all";
+            if (string.Equals(scope, "direct", StringComparison.OrdinalIgnoreCase)) normScope = "direct";
+            else if (string.Equals(scope, "bridge", StringComparison.OrdinalIgnoreCase)) normScope = "bridge";
+
             string envScript = Path.Combine(AppPaths.ToolDir, "colab-env.ps1").Replace("'", "''");
             string toolDir = AppPaths.ToolDir.Replace("'", "''");
             string cmd = string.Format(
-                ". '{0}'; $res = Stop-ColabTunnelProcesses -ToolDir '{1}'; Write-Host ('[隧道] 已停止本地隧道进程数: ' + $res.StoppedCount)",
+                ". '{0}'; $res = Stop-ColabTunnelProcesses -ToolDir '{1}' -Scope '{2}'; Write-Host ('[隧道] 已停止本地隧道进程数 (' + '{2}' + '): ' + $res.StoppedCount)",
                 envScript,
-                toolDir);
+                toolDir,
+                normScope);
             return RunPowerShellCommandAsync(cmd, onOutput, null, ct);
+        }
+
+        public static bool IsLocalTcpPortListening(int port, int timeoutMs)
+        {
+            try
+            {
+                using (TcpClient client = new TcpClient())
+                {
+                    IAsyncResult ar = client.BeginConnect("127.0.0.1", port, null, null);
+                    bool ok = ar.AsyncWaitHandle.WaitOne(timeoutMs, false);
+                    if (ok && client.Connected)
+                    {
+                        try { client.EndConnect(ar); } catch { }
+                        return true;
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return false;
+        }
+
+        public static bool IsSafeSshTarget(string target)
+        {
+            if (string.IsNullOrWhiteSpace(target)) return false;
+            string t = target.Trim();
+            if (t.StartsWith("-", StringComparison.Ordinal)) return false;
+            for (int i = 0; i < t.Length; i++)
+            {
+                char c = t[i];
+                if (char.IsWhiteSpace(c) || c == '"' || c == '\'' || c == ';' || c == '&' || c == '|' || c == '`' || c == '$')
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        public static bool StartDetachedBridgeTunnel(string relayServer, Action<string, bool> log)
+        {
+            if (!IsSafeSshTarget(relayServer))
+            {
+                if (log != null) log("[错误] 中转服务器名称无效，请检查「配置中转服务器与隧道模式」。", true);
+                return false;
+            }
+            if (!File.Exists(AppPaths.ClientBridgePs1))
+            {
+                if (log != null) log("[错误] 未找到服务器桥接脚本：" + AppPaths.ClientBridgePs1, true);
+                return false;
+            }
+            string srv = relayServer.Trim();
+            ProcessStartInfo psi = new ProcessStartInfo();
+            psi.FileName = "powershell.exe";
+            psi.Arguments = string.Format(
+                "-NoLogo -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \"{0}\" -Server \"{1}\" -PidFile \"{2}\" -LogFile \"{3}\"",
+                AppPaths.ClientBridgePs1,
+                srv,
+                AppPaths.BridgePidFile,
+                AppPaths.BridgeLog);
+            psi.WorkingDirectory = Directory.Exists(AppPaths.ToolDir) ? AppPaths.ToolDir : AppPaths.UserProfile;
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            ScrubProxyEnvironment(psi);
+            Process.Start(psi);
+            if (log != null)
+            {
+                log(string.Format("[服务器桥接: {0}] 已后台无窗拉起 client-bridge.ps1（映射 8080 / 18080 / 8787）。", srv), false);
+            }
+            return true;
+        }
+
+        internal static RelayProbeResult ParseRelayProbeOutput(string stdout)
+        {
+            RelayProbeResult res = new RelayProbeResult();
+            res.SshReachable = true;
+            if (string.IsNullOrEmpty(stdout)) return res;
+
+            string[] lines = stdout.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string ln = lines[i].Trim();
+                if (ln.StartsWith("P80=", StringComparison.Ordinal))
+                {
+                    string code = ln.Substring(4).Trim();
+                    if (code == "200") res.Remote8080Online = true;
+                }
+                else if (ln.StartsWith("P180=", StringComparison.Ordinal))
+                {
+                    string code = ln.Substring(5).Trim();
+                    if (code == "200") res.Remote18080Online = true;
+                }
+                else if (ln.StartsWith("STATUS=", StringComparison.Ordinal))
+                {
+                    string json = ln.Substring(7).Trim();
+                    if (json.StartsWith("{", StringComparison.Ordinal))
+                    {
+                        res.RawStatusJson = json;
+                        res.ApiReachable = true;
+                        if (Regex.IsMatch(json, "\"http_online\"\\s*:\\s*true", RegexOptions.IgnoreCase))
+                        {
+                            res.HttpOnline = true;
+                        }
+                        if (Regex.IsMatch(json, "\"task_running\"\\s*:\\s*true", RegexOptions.IgnoreCase))
+                        {
+                            res.TaskRunning = true;
+                        }
+                        Match mTask = Regex.Match(json, "\"task_name\"\\s*:\\s*\"([^\"]*)\"");
+                        if (mTask.Success) res.TaskName = mTask.Groups[1].Value;
+                        if (Regex.IsMatch(json, "\"tunnel_alive\"\\s*:\\s*true", RegexOptions.IgnoreCase))
+                        {
+                            res.TunnelAlive = true;
+                        }
+                        Match mAct = Regex.Match(json, "\"active_assignments\"\\s*:\\s*(\\d+)");
+                        int act;
+                        if (mAct.Success && int.TryParse(mAct.Groups[1].Value, out act))
+                        {
+                            res.ActiveAssignments = act;
+                        }
+                        Match mMod = Regex.Match(json, "\"model_id\"\\s*:\\s*\"([^\"]+)\"");
+                        if (mMod.Success) res.ModelId = mMod.Groups[1].Value;
+                    }
+                }
+            }
+            if (res.Remote8080Online || res.Remote18080Online)
+            {
+                res.HttpOnline = true;
+            }
+            return res;
+        }
+
+        internal static LocalColabProbeResult ParseLocalColabSessionsOutput(string stdout)
+        {
+            LocalColabProbeResult res = new LocalColabProbeResult();
+            if (stdout == null) return res;
+            res.QuerySucceeded = true;
+            string[] lines = stdout.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string t = lines[i].Trim();
+                if (!t.StartsWith("[", StringComparison.Ordinal) || t.StartsWith("[colab]", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                if (Regex.IsMatch(t, @"Variant:\s*GPU\b", RegexOptions.IgnoreCase))
+                {
+                    res.HasGpuSession = true;
+                    if (string.IsNullOrEmpty(res.Summary)) res.Summary = t;
+                }
+                else if (Regex.IsMatch(t, @"Hardware:\s*(?:CPU|NONE)\b", RegexOptions.IgnoreCase))
+                {
+                    res.HasCpuOnly = true;
+                    if (string.IsNullOrEmpty(res.Summary)) res.Summary = t;
+                }
+            }
+            return res;
+        }
+
+        internal static TunnelRouteAction DecideTunnelRoute(
+            string tunnelMode,
+            string relayServer,
+            RelayProbeResult relayFastProbe,
+            LocalColabProbeResult localProbe,
+            RelayProbeResult relayFullProbe)
+        {
+            bool hasRelay = IsSafeSshTarget(relayServer);
+            if (string.Equals(tunnelMode, "Local", StringComparison.OrdinalIgnoreCase))
+            {
+                return TunnelRouteAction.UseLocalDirect;
+            }
+
+            if (string.Equals(tunnelMode, "Relay", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!hasRelay) return TunnelRouteAction.ConfigMissing;
+                if (relayFastProbe != null && relayFastProbe.TaskRunning)
+                {
+                    return TunnelRouteAction.WaitRelayTask;
+                }
+                if (relayFastProbe != null && (relayFastProbe.HttpOnline || relayFastProbe.TunnelAlive))
+                {
+                    return TunnelRouteAction.UseRelayExisting;
+                }
+                if (relayFullProbe != null && relayFullProbe.TaskRunning)
+                {
+                    return TunnelRouteAction.WaitRelayTask;
+                }
+                if (relayFullProbe != null && (relayFullProbe.HttpOnline || relayFullProbe.TunnelAlive))
+                {
+                    return TunnelRouteAction.UseRelayExisting;
+                }
+                if (relayFullProbe != null && relayFullProbe.ActiveAssignments > 0)
+                {
+                    return TunnelRouteAction.UseRelayStartRemote;
+                }
+                if (relayFullProbe != null && relayFullProbe.ActiveAssignments == 0)
+                {
+                    return TunnelRouteAction.NoActiveGpu;
+                }
+                if (relayFastProbe != null && relayFastProbe.SshReachable)
+                {
+                    return TunnelRouteAction.UseRelayStartRemote;
+                }
+                return TunnelRouteAction.NoActiveGpu;
+            }
+
+            // Auto 智能匹配
+            if (hasRelay && relayFastProbe != null && relayFastProbe.TaskRunning)
+            {
+                return TunnelRouteAction.WaitRelayTask;
+            }
+            if (hasRelay && relayFastProbe != null && (relayFastProbe.HttpOnline || relayFastProbe.TunnelAlive))
+            {
+                return TunnelRouteAction.UseRelayExisting;
+            }
+            if (localProbe != null && localProbe.QuerySucceeded && localProbe.HasGpuSession)
+            {
+                return TunnelRouteAction.UseLocalDirect;
+            }
+            if (hasRelay && relayFullProbe != null && relayFullProbe.TaskRunning)
+            {
+                return TunnelRouteAction.WaitRelayTask;
+            }
+            if (hasRelay && relayFullProbe != null && (relayFullProbe.HttpOnline || relayFullProbe.TunnelAlive))
+            {
+                return TunnelRouteAction.UseRelayExisting;
+            }
+            if (hasRelay && relayFullProbe != null && relayFullProbe.ActiveAssignments > 0)
+            {
+                return TunnelRouteAction.UseRelayStartRemote;
+            }
+            if (!hasRelay && (localProbe == null || !localProbe.QuerySucceeded))
+            {
+                return TunnelRouteAction.UseLocalDirect;
+            }
+            return TunnelRouteAction.NoActiveGpu;
+        }
+
+        public static Task<RelayProbeResult> ProbeRelayAsync(string relayServer, bool skipCloud, int timeoutMs)
+        {
+            return Task.Run(delegate
+            {
+                RelayProbeResult fail = new RelayProbeResult();
+                if (!IsSafeSshTarget(relayServer))
+                {
+                    fail.Error = "未配置有效中转服务器";
+                    return fail;
+                }
+                string srv = relayServer.Trim();
+                int skipFlag = skipCloud ? 1 : 0;
+                int curlMax = skipCloud ? 3 : 18;
+                string remoteCmd = string.Format(
+                    "p80=$(curl -s -o /dev/null -w '%{{http_code}}' --max-time 2 http://127.0.0.1:8080/v1/models 2>/dev/null || echo 000); " +
+                    "p180=$(curl -s -o /dev/null -w '%{{http_code}}' --max-time 2 http://127.0.0.1:18080/v1/models 2>/dev/null || echo 000); " +
+                    "echo \"P80=$p80\"; echo \"P180=$p180\"; printf 'STATUS='; " +
+                    "curl -s --max-time {0} \"http://127.0.0.1:8787/api/status?skip_cloud={1}\" 2>/dev/null || true; echo ''",
+                    curlMax,
+                    skipFlag);
+                string sshArgs = string.Format(
+                    "-o BatchMode=yes -o ConnectTimeout=4 -o StrictHostKeyChecking=accept-new {0} \"{1}\"",
+                    srv,
+                    remoteCmd.Replace("\"", "\\\""));
+
+                int ec;
+                string stdout;
+                string stderr;
+                bool ok = RunQuickCapture(AppPaths.SshExe, sshArgs, timeoutMs, out ec, out stdout, out stderr);
+                if (!ok || ec != 0)
+                {
+                    fail.Error = string.IsNullOrEmpty(stderr) ? ("SSH 探测失败 (exit=" + ec + ")") : stderr.Trim();
+                    return fail;
+                }
+                return ParseRelayProbeOutput(stdout);
+            });
+        }
+
+        public static Task<bool> TriggerRelayRemoteTunnelAsync(string relayServer)
+        {
+            return Task.Run(delegate
+            {
+                if (!IsSafeSshTarget(relayServer)) return false;
+                string srv = relayServer.Trim();
+                string remoteCmd = "curl -sS --max-time 10 -X POST -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:8787/api/tunnel";
+                string sshArgs = string.Format(
+                    "-o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new {0} \"{1}\"",
+                    srv,
+                    remoteCmd);
+                int ec;
+                string stdout;
+                string stderr;
+                bool ok = RunQuickCapture(AppPaths.SshExe, sshArgs, 14000, out ec, out stdout, out stderr);
+                return ok && ec == 0 && !string.IsNullOrEmpty(stdout) && stdout.IndexOf("\"ok\"", StringComparison.OrdinalIgnoreCase) >= 0;
+            });
+        }
+
+        public static Task<LocalColabProbeResult> ProbeLocalColabSessionsAsync()
+        {
+            return Task.Run(delegate
+            {
+                LocalColabProbeResult fail = new LocalColabProbeResult();
+                if (!File.Exists(AppPaths.ColabExe))
+                {
+                    fail.Error = "未找到 colab.exe";
+                    return fail;
+                }
+                int ec;
+                string stdout;
+                string stderr;
+                bool ok = RunQuickCapture(AppPaths.ColabExe, "sessions", 10000, out ec, out stdout, out stderr);
+                if (!ok || ec != 0)
+                {
+                    fail.Error = string.IsNullOrEmpty(stderr) ? ("colab sessions 失败 (exit=" + ec + ")") : stderr.Trim();
+                    return fail;
+                }
+                return ParseLocalColabSessionsOutput(stdout);
+            });
+        }
+
+        private static bool RunQuickCapture(string fileName, string arguments, int timeoutMs, out int exitCode, out string stdout, out string stderr)
+        {
+            exitCode = -1;
+            stdout = "";
+            stderr = "";
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = fileName;
+                psi.Arguments = arguments;
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                psi.StandardOutputEncoding = Encoding.UTF8;
+                psi.StandardErrorEncoding = Encoding.UTF8;
+                ScrubProxyEnvironment(psi);
+
+                using (Process p = Process.Start(psi))
+                {
+                    Task<string> tOut = p.StandardOutput.ReadToEndAsync();
+                    Task<string> tErr = p.StandardError.ReadToEndAsync();
+                    if (!p.WaitForExit(timeoutMs))
+                    {
+                        try { p.Kill(); } catch { }
+                        stderr = "timeout";
+                        return false;
+                    }
+                    p.WaitForExit();
+                    exitCode = p.ExitCode;
+                    stdout = tOut.Result ?? "";
+                    stderr = tErr.Result ?? "";
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                stderr = ex.Message;
+                return false;
+            }
         }
 
         public static Task<int> RunProcessAsync(

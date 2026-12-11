@@ -41,6 +41,7 @@ namespace ColabControl
         private Icon _iconBusy;
 
         private Label _lblCloudPill;
+        private Label _lblChannelPill;
         private Label _lblBalancePill;
         private Button _btnRefreshCloud;
 
@@ -71,6 +72,9 @@ namespace ColabControl
         private string _selectedGpu = "G4";
         private string _cyberFrostHfRepo = "";
         private string _cyberFrostHfToken = "";
+        private string _relayServer = "";
+        private string _tunnelMode = "Auto";
+        private string _activeTunnelChannel = "";
 
         private SoftCheckBox _chkVerboseLog;
         private SoftCheckBox _chkSlowAlert;
@@ -140,6 +144,7 @@ namespace ColabControl
             Shown += delegate
             {
                 AppendAppLog("● 控制台已就绪。点右上角 × 会最小化到右下角托盘，不影响后台隧道运行。", LogFormatter.ColInfo);
+                UpdateChannelBadge();
                 TriggerPortPoll();
                 TriggerCloudPoll(false);
                 if (startMinimized)
@@ -194,8 +199,18 @@ namespace ColabControl
             _lblCloudPill.BackColor = Color.FromArgb(239, 239, 242);
             _lblCloudPill.Padding = new Padding(10, 4, 10, 4);
             _lblCloudPill.AutoSize = true;
-            _lblCloudPill.Margin = new Padding(0, 6, 0, 0);
+            _lblCloudPill.Margin = new Padding(0, 6, 8, 0);
             headerLeft.Controls.Add(_lblCloudPill);
+
+            _lblChannelPill = new SoftBadge();
+            _lblChannelPill.Text = "通道: 未连";
+            _lblChannelPill.Font = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Bold);
+            _lblChannelPill.ForeColor = TextSecondary;
+            _lblChannelPill.BackColor = Color.FromArgb(239, 239, 242);
+            _lblChannelPill.Padding = new Padding(10, 4, 10, 4);
+            _lblChannelPill.AutoSize = true;
+            _lblChannelPill.Margin = new Padding(0, 6, 0, 0);
+            headerLeft.Controls.Add(_lblChannelPill);
 
             FlowLayoutPanel headerRight = new FlowLayoutPanel();
             headerRight.Dock = DockStyle.Right;
@@ -317,8 +332,11 @@ namespace ColabControl
             _btnBenchmark.Click += delegate { RunNamedScript("8080 真机测速", AppPaths.TestPs1, "-Port 8080"); };
 
             _moreMenu = new SoftContextMenuStrip(false);
-            _moreMenu.Items.Add("读取最近隧道日志 (tunnel.log)", null, delegate { ShowTunnelLogTail(); });
+            _moreMenu.Items.Add("读取最近隧道日志 (自动匹配通道)", null, delegate { ShowTunnelLogTail(); });
             _moreMenu.Items.Add("仅停止本地隧道（保留云端）", null, delegate { HandleStopLocalTunnelOnly(); });
+            _moreMenu.Items.Add(new ToolStripSeparator());
+            _moreMenu.Items.Add("配置中转服务器与隧道模式...", null, delegate { HandleConfigureRelay(); });
+            _moreMenu.Items.Add("打开服务器中转面板 (http://127.0.0.1:8787)", null, delegate { HandleOpenRelayWebPanel(); });
             _moreMenu.Items.Add(new ToolStripSeparator());
             _miGDriveStatus = new ToolStripMenuItem("查看 Google Drive 加速仓状态", null, delegate { RunNamedScript("查看 Google Drive 加速仓状态", AppPaths.SyncGDrivePs1, "-StatusOnly"); });
             _miGDriveSync = new ToolStripMenuItem("增量同步云端模型到 Google Drive...", null, delegate { HandleSyncGDrive(); });
@@ -678,6 +696,7 @@ namespace ColabControl
                     RefreshRightCard();
                 }
 
+                UpdateChannelBadge();
                 UpdateTrayStatus();
                 EvaluateSlowdownAlert(_last8080);
             }
@@ -702,6 +721,7 @@ namespace ColabControl
                 _last18080 = snap180;
                 _skip18080Polls = (snap180 != null && snap180.Online) ? 0 : 4;
                 RefreshRightCard();
+                UpdateChannelBadge();
                 UpdateTrayStatus();
             }
             catch
@@ -857,8 +877,48 @@ namespace ColabControl
             }
         }
 
+        internal static string NormalizeTunnelMode(string mode)
+        {
+            if (string.Equals(mode, "Relay", StringComparison.OrdinalIgnoreCase)) return "Relay";
+            if (string.Equals(mode, "Local", StringComparison.OrdinalIgnoreCase)) return "Local";
+            return "Auto";
+        }
+
+        internal static int PickConnectedPort(PortSnapshot s8080, PortSnapshot s18080, int preferredPort)
+        {
+            bool ok80 = s8080 != null && s8080.Online;
+            bool ok180 = s18080 != null && s18080.Online;
+            if (preferredPort == 18080)
+            {
+                if (ok180) return 18080;
+                if (ok80) return 8080;
+                return 0;
+            }
+            if (ok80) return 8080;
+            if (ok180) return 18080;
+            return 0;
+        }
+
         private async void HandleStartSilentTunnel()
         {
+            bool hasActiveInference =
+                (_last8080 != null && _last8080.ActiveRequests > 0) ||
+                (_last18080 != null && _last18080.ActiveRequests > 0);
+            if (hasActiveInference)
+            {
+                if (!Visible || WindowState == FormWindowState.Minimized)
+                {
+                    RestoreFromTray();
+                }
+                bool confirmed = SoftDialog.Confirm(
+                    this,
+                    "重连隧道确认",
+                    "当前有正在生成的推理会话，重连隧道会中断本轮输出，是否继续？",
+                    "继续重连",
+                    "取消",
+                    SoftDialogTone.Danger);
+                if (!confirmed) return;
+            }
             await StartSilentTunnelAndWaitAsync(30);
         }
 
@@ -873,21 +933,142 @@ namespace ColabControl
             _btnStartTunnel.Enabled = false;
             try
             {
-                AppendAppLog(string.Format("▸ 正在后台静默启动 / 接管本地 {0} 隧道（无黑窗）...", targetPort), LogFormatter.ColInfo);
-                TaskRunner.StartDetachedSilentTunnel(LogFromWorker);
+                string mode = NormalizeTunnelMode(_tunnelMode);
+                string relay = (_relayServer ?? "").Trim();
+                bool hasRelay = TaskRunner.IsSafeSshTarget(relay);
 
-                for (int i = 1; i <= waitSeconds; i++)
+                RelayProbeResult relayFast = null;
+                RelayProbeResult relayFull = null;
+                LocalColabProbeResult localProbe = null;
+
+                if (string.Equals(mode, "Auto", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (hasRelay)
+                    {
+                        AppendAppLog(string.Format("▸ [智能隧道] 正在快速探测中转服务器 ({0}) 隧道状态...", relay), LogFormatter.ColInfo);
+                        relayFast = await TaskRunner.ProbeRelayAsync(relay, true, 6000);
+                    }
+                    if (relayFast == null || (!relayFast.HttpOnline && !relayFast.TunnelAlive && !relayFast.TaskRunning))
+                    {
+                        AppendAppLog("▸ [智能隧道] 服务器隧道未在线，正在探测本机 Colab GPU 会话...", LogFormatter.ColInfo);
+                        localProbe = await TaskRunner.ProbeLocalColabSessionsAsync();
+                        if ((!localProbe.QuerySucceeded || !localProbe.HasGpuSession) && hasRelay && relayFast != null && relayFast.SshReachable)
+                        {
+                            AppendAppLog(string.Format("▸ [智能隧道] 正在通过中转服务器 ({0}) 核验云端实例状态...", relay), LogFormatter.ColInfo);
+                            relayFull = await TaskRunner.ProbeRelayAsync(relay, false, 22000);
+                        }
+                    }
+                }
+                else if (string.Equals(mode, "Relay", StringComparison.OrdinalIgnoreCase) && hasRelay)
+                {
+                    AppendAppLog(string.Format("▸ [服务器桥接: {0}] 正在核验远端隧道状态...", relay), LogFormatter.ColInfo);
+                    relayFast = await TaskRunner.ProbeRelayAsync(relay, true, 6000);
+                    if (relayFast == null || (!relayFast.HttpOnline && !relayFast.TunnelAlive && !relayFast.TaskRunning))
+                    {
+                        relayFull = await TaskRunner.ProbeRelayAsync(relay, false, 22000);
+                    }
+                }
+
+                TunnelRouteAction route = TaskRunner.DecideTunnelRoute(mode, relay, relayFast, localProbe, relayFull);
+                if (route == TunnelRouteAction.ConfigMissing)
+                {
+                    AppendAppLog("▲ 当前设为「强制服务器桥接」但未配置中转服务器，请先点击「更多工具 ▾ -> 配置中转服务器与隧道模式...」。", LogFormatter.ColWarn);
+                    return false;
+                }
+                if (route == TunnelRouteAction.WaitRelayTask)
+                {
+                    string runningTask = "";
+                    if (relayFast != null && !string.IsNullOrEmpty(relayFast.TaskName)) runningTask = relayFast.TaskName;
+                    else if (relayFull != null && !string.IsNullOrEmpty(relayFull.TaskName)) runningTask = relayFull.TaskName;
+                    if (string.IsNullOrEmpty(runningTask)) runningTask = "云端任务";
+                    AppendAppLog(
+                        string.Format("▲ 中转服务器 ({0}) 正在执行任务「{1}」，为防与手机/服务器抢连已暂缓，完成后再点即可自动桥接。", relay, runningTask),
+                        LogFormatter.ColWarn);
+                    return false;
+                }
+                if (route == TunnelRouteAction.NoActiveGpu)
+                {
+                    AppendAppLog("▲ 云端当前无运行中 GPU 实例，请先点击「开机部署」或在手机 Telegram 抢卡（为防误建纯 CPU 实例已取消连接）。", LogFormatter.ColWarn);
+                    return false;
+                }
+
+                string channelLabel;
+                if (route == TunnelRouteAction.UseRelayExisting || route == TunnelRouteAction.UseRelayStartRemote)
+                {
+                    channelLabel = string.Format("[服务器桥接: {0}]", relay);
+                    await TaskRunner.StopTunnelScopeAsync("all", null, CancellationToken.None);
+                    if (route == TunnelRouteAction.UseRelayStartRemote)
+                    {
+                        AppendAppLog(string.Format("▸ {0} 远端隧道未启动，正在自动触发服务器重连 Colab 隧道...", channelLabel), LogFormatter.ColInfo);
+                        bool triggered = await TaskRunner.TriggerRelayRemoteTunnelAsync(relay);
+                        if (!triggered)
+                        {
+                            AppendAppLog(string.Format("▲ {0} 触发远端 /api/tunnel 未返回成功，将继续尝试桥接并等待连通。", channelLabel), LogFormatter.ColWarn);
+                        }
+                    }
+                    else if (relayFast != null && !relayFast.HttpOnline && relayFast.TunnelAlive)
+                    {
+                        AppendAppLog(string.Format("▸ {0} 检测到服务器隧道正在建连过渡中，直接复用桥接并等待就绪（零互踢）...", channelLabel), LogFormatter.ColInfo);
+                    }
+                    else
+                    {
+                        AppendAppLog(string.Format("▸ {0} 检测到服务器隧道已在线，优先复用桥接（零互踢）...", channelLabel), LogFormatter.ColInfo);
+                    }
+                    if (!TaskRunner.StartDetachedBridgeTunnel(relay, LogFromWorker))
+                    {
+                        return false;
+                    }
+                    _activeTunnelChannel = "Relay";
+                    UpdateChannelBadge();
+                }
+                else
+                {
+                    channelLabel = "[本机直连]";
+                    await TaskRunner.StopTunnelScopeAsync("bridge", null, CancellationToken.None);
+                    AppendAppLog("▸ [本机直连] 正在后台静默启动 / 接管本地隧道（自动适配 [?] 孤儿 GPU，无黑窗）...", LogFormatter.ColInfo);
+                    TaskRunner.StartDetachedSilentTunnel(LogFromWorker);
+                    _activeTunnelChannel = "Local";
+                    UpdateChannelBadge();
+                }
+
+                int totalWait = route == TunnelRouteAction.UseRelayStartRemote ? Math.Max(waitSeconds, 35) : waitSeconds;
+                for (int i = 1; i <= totalWait; i++)
                 {
                     await Task.Delay(1000);
-                    PortSnapshot s = await _monitor.PollPortAsync(targetPort);
-                    if (s.Online)
+                    Task<PortSnapshot> t80 = _monitor.PollPortAsync(8080);
+                    Task<PortSnapshot> t180 = _monitor.PollPortAsync(18080);
+                    await Task.WhenAll(t80, t180);
+
+                    PortSnapshot s80 = t80.Result;
+                    PortSnapshot s180 = t180.Result;
+                    int hitPort = PickConnectedPort(s80, s180, targetPort);
+                    if (hitPort > 0)
                     {
-                        AppendAppLog(string.Format("✓ 隧道已静默连通：127.0.0.1:{0}（{1} · {2}）", targetPort, s.Engine, s.ModelId), LogFormatter.ColSuccess);
+                        _last8080 = s80;
+                        _last18080 = s180;
+                        PortSnapshot primarySnap = (hitPort == 18080) ? s180 : s80;
+                        PortSnapshot otherSnap = (hitPort == 18080) ? s80 : s180;
+                        int otherPort = (hitPort == 18080) ? 8080 : 18080;
+
+                        string extra = (otherSnap != null && otherSnap.Online)
+                            ? string.Format(" | 副通道 :{0}（{1} · {2}）同步在线", otherPort, otherSnap.Engine, otherSnap.ModelId)
+                            : "";
+                        AppendAppLog(
+                            string.Format("✓ {0} 隧道已静默连通：127.0.0.1:{1}（{2} · {3}）{4}",
+                                channelLabel, hitPort, primarySnap.Engine, primarySnap.ModelId, extra),
+                            LogFormatter.ColSuccess);
+                        if (hitPort == 18080 || (s180 != null && s180.Online))
+                        {
+                            _skip18080Polls = 0;
+                        }
+                        UpdateChannelBadge();
                         TriggerPortPoll();
+                        TriggerCloudPoll(false);
                         return true;
                     }
                 }
-                AppendAppLog(string.Format("▲ {0} 秒内 {1} 尚未连通，可点「更多工具 ▾ -> 读取隧道日志」查看原因。", waitSeconds, targetPort), LogFormatter.ColWarn);
+                AppendAppLog(string.Format("▲ {0} {1} 秒内 8080/18080 尚未连通，可点「更多工具 ▾ -> 读取最近隧道日志」查看原因。", channelLabel, totalWait), LogFormatter.ColWarn);
+                UpdateChannelBadge();
                 return false;
             }
             finally
@@ -908,6 +1089,8 @@ namespace ColabControl
             {
                 return TaskRunner.StopLocalTunnelOnlyAsync(LogFromWorker, ct);
             });
+            _activeTunnelChannel = "";
+            UpdateChannelBadge();
             TriggerPortPoll();
         }
 
@@ -1083,6 +1266,42 @@ namespace ColabControl
             }
         }
 
+        private void HandleConfigureRelay()
+        {
+            string newServer;
+            string newMode;
+            if (!RelayConfigDialog.Edit(this, _relayServer, _tunnelMode, out newServer, out newMode))
+            {
+                return;
+            }
+            _relayServer = newServer;
+            _tunnelMode = NormalizeTunnelMode(newMode);
+            SaveSettings();
+            UpdateChannelBadge();
+            string srvDesc = string.IsNullOrEmpty(_relayServer) ? "未配置（仅本机直连）" : _relayServer;
+            AppendAppLog(string.Format("✓ 已保存中转与隧道配置：服务器={0} | 模式={1}", srvDesc, _tunnelMode), LogFormatter.ColSuccess);
+        }
+
+        private void HandleOpenRelayWebPanel()
+        {
+            if (TaskRunner.IsLocalTcpPortListening(8787, 200))
+            {
+                try
+                {
+                    Process.Start(new ProcessStartInfo("http://127.0.0.1:8787") { UseShellExecute = true });
+                    AppendAppLog("▸ 已打开服务器中转面板：http://127.0.0.1:8787", LogFormatter.ColInfo);
+                }
+                catch (Exception ex)
+                {
+                    AppendAppLog("✕ 打开浏览器失败：" + ex.Message, LogFormatter.ColError);
+                }
+            }
+            else
+            {
+                AppendAppLog("▲ 本地 127.0.0.1:8787 尚未桥接在线，请先点击「静默启动 / 重连隧道」连通服务器桥接。", LogFormatter.ColWarn);
+            }
+        }
+
         private void HandleConfigureHfRepo()
         {
             string newRepo;
@@ -1190,6 +1409,8 @@ namespace ColabControl
             {
                 return TaskRunner.RunPowerShellFileAsync(AppPaths.StopPs1, "", LogFromWorker, null, ct);
             });
+            _activeTunnelChannel = "";
+            UpdateChannelBadge();
             TriggerPortPoll();
             TriggerCloudPoll(true);
         }
@@ -1299,18 +1520,120 @@ namespace ColabControl
             if (_miPushHf != null) _miPushHf.Enabled = enabled;
         }
 
+        private static bool IsPidFileProcessAlive(string pidFilePath)
+        {
+            if (string.IsNullOrEmpty(pidFilePath) || !File.Exists(pidFilePath)) return false;
+            try
+            {
+                string raw = File.ReadAllText(pidFilePath, Encoding.UTF8).Trim();
+                int pid;
+                if (int.TryParse(raw, out pid) && pid > 0)
+                {
+                    using (Process p = Process.GetProcessById(pid))
+                    {
+                        if (!p.HasExited) return true;
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return false;
+        }
+
+        internal static string ResolveChannelBadgeText(
+            string activeChannel,
+            bool bridgePidAlive,
+            bool tunnelPidAlive,
+            bool anyPortOnline,
+            string relayServer,
+            out string channelKind)
+        {
+            string relay = (relayServer ?? "").Trim();
+            if (bridgePidAlive || (string.Equals(activeChannel, "Relay", StringComparison.OrdinalIgnoreCase) && anyPortOnline))
+            {
+                channelKind = "Relay";
+                return string.IsNullOrEmpty(relay) ? "通道: 桥接" : ("通道: 桥接 " + Shorten(relay, 18));
+            }
+            if (tunnelPidAlive || (string.Equals(activeChannel, "Local", StringComparison.OrdinalIgnoreCase) && anyPortOnline) || anyPortOnline)
+            {
+                channelKind = "Local";
+                return "通道: 本机直连";
+            }
+            channelKind = "None";
+            return "通道: 未连";
+        }
+
+        private void UpdateChannelBadge()
+        {
+            if (_lblChannelPill == null || _lblChannelPill.IsDisposed) return;
+            bool bridgeAlive = IsPidFileProcessAlive(AppPaths.BridgePidFile);
+            bool tunnelAlive = IsPidFileProcessAlive(Path.Combine(AppPaths.ToolDir, "tunnel.pid"));
+            bool anyOnline = (_last8080 != null && _last8080.Online) || (_last18080 != null && _last18080.Online);
+
+            string kind;
+            string text = ResolveChannelBadgeText(_activeTunnelChannel, bridgeAlive, tunnelAlive, anyOnline, _relayServer, out kind);
+            if (_lblChannelPill.Text != text)
+            {
+                _lblChannelPill.Text = text;
+            }
+            if (kind == "Relay")
+            {
+                _lblChannelPill.ForeColor = UiTheme.ActiveText;
+                _lblChannelPill.BackColor = UiTheme.BlueTint;
+            }
+            else if (kind == "Local")
+            {
+                _lblChannelPill.ForeColor = UiTheme.GreenText;
+                _lblChannelPill.BackColor = UiTheme.GreenTint;
+            }
+            else
+            {
+                _lblChannelPill.ForeColor = TextSecondary;
+                _lblChannelPill.BackColor = Color.FromArgb(239, 239, 242);
+            }
+        }
+
+        private bool IsBridgeChannelActive()
+        {
+            if (string.Equals(_activeTunnelChannel, "Relay", StringComparison.OrdinalIgnoreCase)) return true;
+            if (string.Equals(_activeTunnelChannel, "Local", StringComparison.OrdinalIgnoreCase)) return false;
+            if (IsPidFileProcessAlive(AppPaths.BridgePidFile)) return true;
+            if (IsPidFileProcessAlive(Path.Combine(AppPaths.ToolDir, "tunnel.pid"))) return false;
+            return TaskRunner.IsLocalTcpPortListening(8787, 120);
+        }
+
         private void ShowTunnelLogTail()
         {
-            if (!File.Exists(AppPaths.TunnelLog))
+            bool preferBridge = IsBridgeChannelActive();
+            string primaryPath = preferBridge ? AppPaths.BridgeLog : AppPaths.TunnelLog;
+            string primaryLabel = preferBridge ? "服务器桥接 · bridge.log" : "本机直连 · tunnel.log";
+            string fallbackPath = preferBridge ? AppPaths.TunnelLog : AppPaths.BridgeLog;
+            string fallbackLabel = preferBridge ? "本机直连 · tunnel.log" : "服务器桥接 · bridge.log";
+
+            string chosenPath = null;
+            string chosenLabel = null;
+            if (File.Exists(primaryPath))
             {
-                AppendAppLog("● 尚未生成 tunnel.log。", LogFormatter.ColMuted);
+                chosenPath = primaryPath;
+                chosenLabel = primaryLabel;
+            }
+            else if (File.Exists(fallbackPath))
+            {
+                chosenPath = fallbackPath;
+                chosenLabel = fallbackLabel;
+            }
+
+            if (string.IsNullOrEmpty(chosenPath))
+            {
+                AppendAppLog(string.Format("● 尚未生成隧道日志（{0}）。", primaryLabel), LogFormatter.ColMuted);
                 return;
             }
             try
             {
-                string[] lines = File.ReadAllLines(AppPaths.TunnelLog, Encoding.UTF8);
+                string[] lines = File.ReadAllLines(chosenPath, Encoding.UTF8);
                 int start = Math.Max(0, lines.Length - 15);
-                AppendAppLog("▸ 最近 15 条隧道日志（tunnel.log）：", LogFormatter.ColInfo);
+                AppendAppLog(string.Format("▸ 最近 15 条隧道日志（{0}）：", chosenLabel), LogFormatter.ColInfo);
                 for (int i = start; i < lines.Length; i++)
                 {
                     if (!string.IsNullOrWhiteSpace(lines[i]))
@@ -1321,7 +1644,7 @@ namespace ColabControl
             }
             catch (Exception ex)
             {
-                AppendAppLog("✕ 读取 tunnel.log 失败：" + ex.Message, LogFormatter.ColError);
+                AppendAppLog("✕ 读取隧道日志失败：" + ex.Message, LogFormatter.ColError);
             }
         }
 
@@ -1435,35 +1758,64 @@ namespace ColabControl
             return s.Substring(0, maxLen - 3) + "...";
         }
 
+        internal static void ParseRelaySettingsFromLines(string[] lines, out bool hasRelayKey, ref string relayServer, ref string tunnelMode)
+        {
+            hasRelayKey = false;
+            if (lines == null) return;
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string ln = lines[i] ?? "";
+                if (ln.StartsWith("RelayServer=", StringComparison.Ordinal))
+                {
+                    hasRelayKey = true;
+                    relayServer = ln.Substring("RelayServer=".Length).Trim();
+                }
+                else if (ln.StartsWith("TunnelMode=", StringComparison.Ordinal))
+                {
+                    tunnelMode = NormalizeTunnelMode(ln.Substring("TunnelMode=".Length).Trim());
+                }
+            }
+        }
+
         private void LoadSettings()
         {
             _loadingSettings = true;
             try
             {
-                if (!File.Exists(AppPaths.SettingsFile)) return;
-                string[] lines = File.ReadAllLines(AppPaths.SettingsFile, Encoding.UTF8);
-                for (int i = 0; i < lines.Length; i++)
+                bool hasRelayKey = false;
+                if (File.Exists(AppPaths.SettingsFile))
                 {
-                    if (lines[i] == "SlowAlert=0") _chkSlowAlert.Checked = false;
-                    if (lines[i] == "CloseToTray=0") _chkCloseToTray.Checked = false;
-                    if (lines[i] == "VerboseLog=1") _chkVerboseLog.Checked = true;
-                    if (lines[i].StartsWith("PreferredGpu=", StringComparison.Ordinal))
+                    string[] lines = File.ReadAllLines(AppPaths.SettingsFile, Encoding.UTF8);
+                    for (int i = 0; i < lines.Length; i++)
                     {
-                        string val = lines[i].Substring("PreferredGpu=".Length).Trim().ToUpperInvariant();
-                        if (val == "AUTO" || val == "G4" || val == "A100" || val == "H100")
+                        if (lines[i] == "SlowAlert=0") _chkSlowAlert.Checked = false;
+                        if (lines[i] == "CloseToTray=0") _chkCloseToTray.Checked = false;
+                        if (lines[i] == "VerboseLog=1") _chkVerboseLog.Checked = true;
+                        if (lines[i].StartsWith("PreferredGpu=", StringComparison.Ordinal))
                         {
-                            _selectedGpu = val;
+                            string val = lines[i].Substring("PreferredGpu=".Length).Trim().ToUpperInvariant();
+                            if (val == "AUTO" || val == "G4" || val == "A100" || val == "H100")
+                            {
+                                _selectedGpu = val;
+                            }
+                        }
+                        if (lines[i].StartsWith("CyberFrostHfRepo=", StringComparison.Ordinal))
+                        {
+                            _cyberFrostHfRepo = lines[i].Substring("CyberFrostHfRepo=".Length).Trim();
+                        }
+                        if (lines[i].StartsWith("CyberFrostHfToken=", StringComparison.Ordinal))
+                        {
+                            _cyberFrostHfToken = lines[i].Substring("CyberFrostHfToken=".Length).Trim();
                         }
                     }
-                    if (lines[i].StartsWith("CyberFrostHfRepo=", StringComparison.Ordinal))
-                    {
-                        _cyberFrostHfRepo = lines[i].Substring("CyberFrostHfRepo=".Length).Trim();
-                    }
-                    if (lines[i].StartsWith("CyberFrostHfToken=", StringComparison.Ordinal))
-                    {
-                        _cyberFrostHfToken = lines[i].Substring("CyberFrostHfToken=".Length).Trim();
-                    }
+                    ParseRelaySettingsFromLines(lines, out hasRelayKey, ref _relayServer, ref _tunnelMode);
                 }
+
+                if (!hasRelayKey)
+                {
+                    _relayServer = AppPaths.DetectDefaultRelayServerFromSshConfig();
+                }
+                _tunnelMode = NormalizeTunnelMode(_tunnelMode);
                 UpdateGpuMenuVisuals();
             }
             catch
@@ -1486,6 +1838,8 @@ namespace ColabControl
                 sb.AppendFormat("CloseToTray={0}\r\n", _chkCloseToTray.Checked ? "1" : "0");
                 sb.AppendFormat("VerboseLog={0}\r\n", _chkVerboseLog.Checked ? "1" : "0");
                 sb.AppendFormat("PreferredGpu={0}\r\n", _selectedGpu);
+                sb.AppendFormat("RelayServer={0}\r\n", _relayServer ?? "");
+                sb.AppendFormat("TunnelMode={0}\r\n", NormalizeTunnelMode(_tunnelMode));
                 if (!string.IsNullOrEmpty(_cyberFrostHfRepo))
                 {
                     sb.AppendFormat("CyberFrostHfRepo={0}\r\n", _cyberFrostHfRepo);

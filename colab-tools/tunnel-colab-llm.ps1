@@ -71,7 +71,9 @@ if ($cleanRes.StoppedCount -gt 0) {
 $keyFwd = $keyPath -replace '\\', '/'
 $colabFwd = $colab -replace '\\', '/'
 
-$cfgContent = (@"
+function Write-TunnelSshConfig {
+    param([string]$TargetSession)
+    $cfgContent = (@"
 Host colab-tunnel
   HostName colab-runtime
   User root
@@ -85,10 +87,12 @@ Host colab-tunnel
   ServerAliveCountMax 3
   ConnectTimeout 15
   ExitOnForwardFailure yes
-  ProxyCommand "$colabFwd" ssh --proxy-mode --force -s "$Session"
+  ProxyCommand "$colabFwd" ssh --proxy-mode --force -s "$TargetSession"
 "@) -replace "`r`n", "`n"
+    Write-Utf8NoBomFile -Path $sshCfg -Content $cfgContent
+}
 
-Write-Utf8NoBomFile -Path $sshCfg -Content $cfgContent
+Write-TunnelSshConfig -TargetSession $Session
 Write-Utf8NoBomFile -Path $pidFile -Content "$PID"
 
 $fwd1 = "127.0.0.1:${LocalLlamaPort}:127.0.0.1:${RemoteLlamaPort}"
@@ -117,30 +121,89 @@ function Test-ColabGpuSessionReady {
     $sessRes = Invoke-ColabCliWithRetry -Arguments @("sessions") -MaxAttempts $MaxAttempts -ColabExe $ColabExe
     if ($sessRes.ExitCode -ne 0) {
         return [PSCustomObject]@{
-            State   = "Error"
-            Summary = ("colab sessions 查询失败 (exit={0})" -f $sessRes.ExitCode)
+            State           = "Error"
+            Summary         = ("colab sessions 查询失败 (exit={0})" -f $sessRes.ExitCode)
+            ResolvedSession = $SessionName
         }
     }
 
-    $escaped = [regex]::Escape($SessionName)
-    $matchedLine = ($sessRes.Output -split "`r?`n" | Where-Object { $_ -match ("^\s*\[{0}\]" -f $escaped) } | Select-Object -First 1)
-    if (-not $matchedLine) {
+    $items = @(ConvertFrom-ColabSessionsOutput -Output $sessRes.Output)
+    if ($items.Count -eq 0) {
         return [PSCustomObject]@{
-            State   = "Missing"
-            Summary = ("未发现活跃实例 [{0}]" -f $SessionName)
+            State           = "Missing"
+            Summary         = ("未发现活跃实例 [{0}]" -f $SessionName)
+            ResolvedSession = $SessionName
         }
     }
 
-    if ($matchedLine -match 'Hardware:\s*CPU\b' -and $matchedLine -notmatch 'Variant:\s*GPU\b') {
+    $exact = @($items | Where-Object { $_.Name -eq $SessionName } | Select-Object -First 1)
+    if ($exact.Count -gt 0) {
+        if ($exact[0].IsGpu) {
+            return [PSCustomObject]@{
+                State           = "GpuReady"
+                Summary         = $exact[0].RawLine
+                ResolvedSession = $SessionName
+            }
+        }
+        if ($exact[0].IsCpu) {
+            return [PSCustomObject]@{
+                State           = "CpuOnly"
+                Summary         = $exact[0].RawLine
+                ResolvedSession = $SessionName
+            }
+        }
+    }
+
+    # 同名未命中时，优先自动接管任意型号（G4/H100/A100）的 [?] 孤儿 GPU 实例（网页端/服务器抢到的卡）
+    $orphanGpus = @($items | Where-Object { $_.IsOrphan -and $_.IsGpu })
+    if ($orphanGpus.Count -gt 0) {
+        $picked = $orphanGpus[0]
+        $adoptMsg = "[{0}] [ADOPT] 检测到云端孤儿 GPU 实例 ({1} / {2})，自动接管绑定为 [{3}]..." -f (Get-Date -Format 'HH:mm:ss'), $picked.Hardware, $picked.Endpoint, $SessionName
+        Write-Host $adoptMsg -ForegroundColor Cyan
+        Write-Utf8NoBomLog -Path $logFile -Line $adoptMsg
+        $ad = Import-ColabOrphanSession -Session $SessionName -Endpoint $picked.Endpoint -ColabExe $ColabExe
+        if ($ad.Ok) {
+            $okMsg = "[{0}] [ADOPT_OK] 已接管 {1} 实例 ({2}) 为 [{3}]，继续建立隧道。" -f (Get-Date -Format 'HH:mm:ss'), $picked.Hardware, $picked.Endpoint, $SessionName
+            Write-Host $okMsg -ForegroundColor Green
+            Write-Utf8NoBomLog -Path $logFile -Line $okMsg
+            return [PSCustomObject]@{
+                State           = "GpuReady"
+                Summary         = ("[{0}] {1} | Hardware: {2} | Variant: GPU" -f $SessionName, $picked.Endpoint, $picked.Hardware)
+                ResolvedSession = $SessionName
+            }
+        }
+        $failMsg = "[{0}] [WARN] 自动接管孤儿 GPU 实例失败: {1}" -f (Get-Date -Format 'HH:mm:ss'), $ad.Output
+        Write-Host $failMsg -ForegroundColor Yellow
+        Write-Utf8NoBomLog -Path $logFile -Line $failMsg
+    }
+
+    # 若存在其他已命名活跃 GPU 会话，自动切换连接该会话名（避免反复报错）
+    $namedGpus = @($items | Where-Object { (-not $_.IsOrphan) -and $_.IsGpu })
+    if ($namedGpus.Count -gt 0) {
+        $other = $namedGpus[0]
+        $swMsg = "[{0}] [AUTO_SESSION] 未找到 [{1}]，自动切换至活跃 GPU 会话 [{2}] ({3})。" -f (Get-Date -Format 'HH:mm:ss'), $SessionName, $other.Name, $other.Hardware
+        Write-Host $swMsg -ForegroundColor Cyan
+        Write-Utf8NoBomLog -Path $logFile -Line $swMsg
         return [PSCustomObject]@{
-            State   = "CpuOnly"
-            Summary = $matchedLine.Trim()
+            State           = "GpuReady"
+            Summary         = $other.RawLine
+            ResolvedSession = $other.Name
+        }
+    }
+
+    $cpuOnly = @($items | Where-Object { $_.IsCpu } | Select-Object -First 1)
+    if ($cpuOnly.Count -gt 0) {
+        return [PSCustomObject]@{
+            State           = "CpuOnly"
+            Summary         = $cpuOnly[0].RawLine
+            ResolvedSession = $SessionName
         }
     }
 
     return [PSCustomObject]@{
-        State   = "GpuReady"
-        Summary = $matchedLine.Trim()
+        State           = "Missing"
+        Summary         = ("未发现活跃 GPU 实例 [{0}]" -f $SessionName)
+        ResolvedSession = $SessionName
     }
 }
 
@@ -167,6 +230,10 @@ try {
         Write-Utf8NoBomLog -Path $logFile -Line $msg
         exit 2
     }
+    if ($preCheck.ResolvedSession -and $preCheck.ResolvedSession -ne $Session) {
+        $Session = $preCheck.ResolvedSession
+        Write-TunnelSshConfig -TargetSession $Session
+    }
 
     while ($true) {
         $attempt++
@@ -188,6 +255,10 @@ try {
                 Write-Utf8NoBomLog -Path $logFile -Line $netMsg
                 Start-Sleep -Seconds $delayNet
                 continue
+            }
+            if ($reCheck.ResolvedSession -and $reCheck.ResolvedSession -ne $Session) {
+                $Session = $reCheck.ResolvedSession
+                Write-TunnelSshConfig -TargetSession $Session
             }
         }
         $ts = Get-Date -Format 'HH:mm:ss'

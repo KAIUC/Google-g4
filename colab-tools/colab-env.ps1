@@ -20,9 +20,11 @@ function Get-ColabToolPaths {
         SshExe     = $script:ColabDefaultSshExe
         KeyPath    = $script:ColabDefaultKeyPath
         SshCfg     = Join-Path $ToolDir "colab_ssh.cfg"
-        PidFile    = Join-Path $ToolDir "tunnel.pid"
-        LogFile    = Join-Path $ToolDir "tunnel.log"
-        CacheFile  = Join-Path $ToolDir "cache\infernix-serve-sm120a.tar.gz"
+        PidFile         = Join-Path $ToolDir "tunnel.pid"
+        LogFile         = Join-Path $ToolDir "tunnel.log"
+        BridgePidFile   = Join-Path $ToolDir "bridge.pid"
+        BridgeLogFile   = Join-Path $ToolDir "bridge.log"
+        CacheFile       = Join-Path $ToolDir "cache\infernix-serve-sm120a.tar.gz"
         CacheSha   = Join-Path $ToolDir "cache\infernix-serve-sm120a.tar.gz.sha256"
         TunnelPs1  = Join-Path $ToolDir "tunnel-colab-llm.ps1"
         LlamaPy    = Join-Path $ToolDir "remote_deploy_llama.py"
@@ -175,7 +177,9 @@ function Get-ColabAncestorPids {
 function Get-ColabTunnelProcesses {
     param(
         [string]$ToolDir = $script:ColabToolRoot,
-        [int[]]$ExcludePids = @()
+        [int[]]$ExcludePids = @(),
+        [ValidateSet("all", "direct", "bridge")]
+        [string]$Scope = "all"
     )
 
     $allProcs = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
@@ -196,12 +200,28 @@ function Get-ColabTunnelProcesses {
         $childrenByParent[$ppid].Add($p)
     }
 
+    $wantDirect = ($Scope -eq "all" -or $Scope -eq "direct")
+    $wantBridge = ($Scope -eq "all" -or $Scope -eq "bridge")
+
     $pidFromFile = -1
-    $pidFile = Join-Path $ToolDir "tunnel.pid"
-    if (Test-Path -LiteralPath $pidFile) {
-        $rawPid = (Get-Content -LiteralPath $pidFile -Raw -ErrorAction SilentlyContinue)
-        if ($rawPid -and $rawPid.Trim() -match '^\d+$') {
-            $pidFromFile = [int]$rawPid.Trim()
+    if ($wantDirect) {
+        $pidFile = Join-Path $ToolDir "tunnel.pid"
+        if (Test-Path -LiteralPath $pidFile) {
+            $rawPid = (Get-Content -LiteralPath $pidFile -Raw -ErrorAction SilentlyContinue)
+            if ($rawPid -and $rawPid.Trim() -match '^\d+$') {
+                $pidFromFile = [int]$rawPid.Trim()
+            }
+        }
+    }
+
+    $bridgePidFromFile = -1
+    if ($wantBridge) {
+        $bridgePidFile = Join-Path $ToolDir "bridge.pid"
+        if (Test-Path -LiteralPath $bridgePidFile) {
+            $rawBpid = (Get-Content -LiteralPath $bridgePidFile -Raw -ErrorAction SilentlyContinue)
+            if ($rawBpid -and $rawBpid.Trim() -match '^\d+$') {
+                $bridgePidFromFile = [int]$rawBpid.Trim()
+            }
         }
     }
 
@@ -218,16 +238,27 @@ function Get-ColabTunnelProcesses {
 
         $isPsHost = ($name -eq "powershell.exe" -or $name -eq "pwsh.exe")
         $isInlineCmd = ($cmd -match '(?i)(?:^|\s)-(?:Command|c|EncodedCommand|enc|e)\b')
-        if ($isPsHost -and -not $isInlineCmd -and $cmd -match '(?i)(?:^|\s)(?:-File\s+|&\s*)["'']?[^"'']*tunnel-colab-llm\.ps1(?:["'']|\s|$)') {
-            $isMatch = $true
-        } elseif ($isPsHost -and $id -eq $pidFromFile) {
-            $isMatch = $true
-        } elseif ($name -eq "ssh.exe" -and $cmd -match 'colab_ssh\.cfg|colab-tunnel') {
-            $isMatch = $true
-        } elseif ($name -eq "colab.exe" -and $cmd -match '--proxy-mode') {
-            $isMatch = $true
-        } elseif ($name -eq "python.exe" -and $cmd -match '(google-colab-cli|colab(\.exe)?)' -and $cmd -match '--proxy-mode') {
-            $isMatch = $true
+
+        if ($wantDirect) {
+            if ($isPsHost -and -not $isInlineCmd -and $cmd -match '(?i)(?:^|\s)(?:-File\s+|&\s*)["'']?[^"'']*tunnel-colab-llm\.ps1(?:["'']|\s|$)') {
+                $isMatch = $true
+            } elseif ($isPsHost -and $id -eq $pidFromFile) {
+                $isMatch = $true
+            } elseif ($name -eq "ssh.exe" -and $cmd -match 'colab_ssh\.cfg|colab-tunnel') {
+                $isMatch = $true
+            } elseif ($name -eq "colab.exe" -and $cmd -match '--proxy-mode') {
+                $isMatch = $true
+            } elseif ($name -eq "python.exe" -and $cmd -match '(google-colab-cli|colab(\.exe)?)' -and $cmd -match '--proxy-mode') {
+                $isMatch = $true
+            }
+        }
+
+        if (-not $isMatch -and $wantBridge) {
+            if ($isPsHost -and -not $isInlineCmd -and $cmd -match '(?i)(?:^|\s)(?:-File\s+|&\s*)["'']?[^"'']*client-bridge\.ps1(?:["'']|\s|$)') {
+                $isMatch = $true
+            } elseif ($isPsHost -and $id -eq $bridgePidFromFile) {
+                $isMatch = $true
+            }
         }
 
         if ($isMatch -and $matchedIds.Add($id)) {
@@ -235,7 +266,7 @@ function Get-ColabTunnelProcesses {
         }
     }
 
-    # 沿子进程树补齐由隧道进程派生的 ssh/colab/uv python 子进程
+    # 沿子进程树精准补齐由直连隧道或 client-bridge 派生的 ssh/colab/uv python 子进程（绝不误杀用户手动 ssh vps1）
     while ($queue.Count -gt 0) {
         $parentId = $queue.Dequeue()
         if (-not $childrenByParent.ContainsKey($parentId)) { continue }
@@ -280,6 +311,8 @@ function Stop-ColabTunnelProcesses {
     param(
         [string]$ToolDir = $script:ColabToolRoot,
         [int[]]$ExcludePids = @($PID),
+        [ValidateSet("all", "direct", "bridge")]
+        [string]$Scope = "all",
         [switch]$Quiet
     )
 
@@ -297,7 +330,7 @@ function Stop-ColabTunnelProcesses {
 
     $stoppedList = New-Object System.Collections.Generic.List[int]
     for ($pass = 1; $pass -le 2; $pass++) {
-        $targets = @(Get-ColabTunnelProcesses -ToolDir $ToolDir -ExcludePids $excludeArr)
+        $targets = @(Get-ColabTunnelProcesses -ToolDir $ToolDir -ExcludePids $excludeArr -Scope $Scope)
         if ($targets.Count -eq 0) { break }
 
         foreach ($t in $targets) {
@@ -312,22 +345,26 @@ function Stop-ColabTunnelProcesses {
         Start-Sleep -Milliseconds 400
     }
 
-    $pidFile = Join-Path $ToolDir "tunnel.pid"
-    if (Test-Path -LiteralPath $pidFile) {
-        $rawPid = (Get-Content -LiteralPath $pidFile -Raw -ErrorAction SilentlyContinue)
-        $keepPidFile = $false
-        if ($rawPid -and $rawPid.Trim() -match '^\d+$') {
-            $storedPid = [int]$rawPid.Trim()
-            if ($fullExclude.Contains($storedPid)) {
-                $keepPidFile = $true
+    $pidFilesToClean = New-Object System.Collections.Generic.List[string]
+    if ($Scope -eq "all" -or $Scope -eq "direct") { $pidFilesToClean.Add((Join-Path $ToolDir "tunnel.pid")) }
+    if ($Scope -eq "all" -or $Scope -eq "bridge") { $pidFilesToClean.Add((Join-Path $ToolDir "bridge.pid")) }
+    foreach ($pf in $pidFilesToClean) {
+        if (Test-Path -LiteralPath $pf) {
+            $rawPid = (Get-Content -LiteralPath $pf -Raw -ErrorAction SilentlyContinue)
+            $keepPidFile = $false
+            if ($rawPid -and $rawPid.Trim() -match '^\d+$') {
+                $storedPid = [int]$rawPid.Trim()
+                if ($fullExclude.Contains($storedPid)) {
+                    $keepPidFile = $true
+                }
             }
-        }
-        if (-not $keepPidFile) {
-            Remove-Item -LiteralPath $pidFile -Force -ErrorAction SilentlyContinue
+            if (-not $keepPidFile) {
+                Remove-Item -LiteralPath $pf -Force -ErrorAction SilentlyContinue
+            }
         }
     }
 
-    $remaining = @(Get-ColabTunnelProcesses -ToolDir $ToolDir -ExcludePids $excludeArr)
+    $remaining = @(Get-ColabTunnelProcesses -ToolDir $ToolDir -ExcludePids $excludeArr -Scope $Scope)
     return [PSCustomObject]@{
         StoppedCount   = $stoppedList.Count
         StoppedPids    = @($stoppedList.ToArray())
