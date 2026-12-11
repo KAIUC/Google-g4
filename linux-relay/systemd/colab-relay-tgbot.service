@@ -12,6 +12,8 @@ WorkingDirectory=/opt/Google-g4
 #   TG_BOT_TOKEN=123456:ABC-DEF...
 #   TG_ALLOWED_CHAT_IDS=123456789
 EnvironmentFile=/etc/google-g4-tgbot.env
+# 云端连续闲置防烧钱提醒阈值（分钟，设为 0 关闭；仅提醒绝不自动停卡）
+Environment=TG_IDLE_WARN_MINS=60
 # 默认推理隧道仅绑 127.0.0.1:8080（如需 Tailscale 直连，可将 --bind 改为 100.x.y.z）
 ExecStart=/usr/bin/python3 /opt/Google-g4/linux-relay/tg_bot.py --session colab-llm --bind 127.0.0.1 --local-port 8080 --remote-port 18081
 Restart=always

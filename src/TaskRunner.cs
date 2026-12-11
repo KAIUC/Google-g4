@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -24,6 +26,23 @@ namespace ColabControl
         public string ModelId = "";
         public string RawStatusJson = "";
         public string Error = "";
+        public List<string> Logs = new List<string>();
+    }
+
+    internal sealed class RelayActionResult
+    {
+        public bool Ok;
+        public bool ViaLocalLoopback;
+        public int StatusCode;
+        public string Message = "";
+        public string RawBody = "";
+    }
+
+    internal enum StopCloudStrategy
+    {
+        RelayFirst,
+        LocalWithRelayFallback,
+        LocalOnly
     }
 
     internal sealed class LocalColabProbeResult
@@ -235,6 +254,177 @@ namespace ColabControl
             return true;
         }
 
+        internal static bool IsSafeRelayApiPath(string apiPath)
+        {
+            if (string.IsNullOrWhiteSpace(apiPath)) return false;
+            string p = apiPath.Trim();
+            if (!p.StartsWith("/api/", StringComparison.Ordinal)) return false;
+            for (int i = 0; i < p.Length; i++)
+            {
+                char c = p[i];
+                bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                          c == '/' || c == '_' || c == '-' || c == '?' || c == '=' || c == '&' || c == '.';
+                if (!ok) return false;
+            }
+            return true;
+        }
+
+        internal static StopCloudStrategy DecideStopCloudStrategy(
+            bool isBridgeActive,
+            bool local8787Listening,
+            string relayServer)
+        {
+            bool hasRelay = IsSafeSshTarget(relayServer);
+            if (hasRelay && (isBridgeActive || local8787Listening))
+            {
+                return StopCloudStrategy.RelayFirst;
+            }
+            if (hasRelay)
+            {
+                return StopCloudStrategy.LocalWithRelayFallback;
+            }
+            return StopCloudStrategy.LocalOnly;
+        }
+
+        private static string UnescapeJsonString(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "";
+            StringBuilder sb = new StringBuilder(raw.Length);
+            for (int i = 0; i < raw.Length; i++)
+            {
+                char c = raw[i];
+                if (c == '\\' && i + 1 < raw.Length)
+                {
+                    char n = raw[++i];
+                    if (n == '"') sb.Append('"');
+                    else if (n == '\\') sb.Append('\\');
+                    else if (n == '/') sb.Append('/');
+                    else if (n == 'b') sb.Append('\b');
+                    else if (n == 'f') sb.Append('\f');
+                    else if (n == 'n') sb.Append('\n');
+                    else if (n == 'r') sb.Append('\r');
+                    else if (n == 't') sb.Append('\t');
+                    else if (n == 'u' && i + 4 < raw.Length)
+                    {
+                        string hex = raw.Substring(i + 1, 4);
+                        int code;
+                        if (int.TryParse(hex, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out code))
+                        {
+                            sb.Append((char)code);
+                            i += 4;
+                        }
+                        else
+                        {
+                            sb.Append("\\u");
+                        }
+                    }
+                    else
+                    {
+                        sb.Append(n);
+                    }
+                }
+                else
+                {
+                    sb.Append(c);
+                }
+            }
+            return sb.ToString();
+        }
+
+        internal static List<string> ParseLogsArrayFromStatusJson(string json)
+        {
+            List<string> list = new List<string>();
+            if (string.IsNullOrEmpty(json)) return list;
+
+            Match mKey = Regex.Match(json, "\"logs\"\\s*:\\s*\\[");
+            if (!mKey.Success) return list;
+
+            int idx = mKey.Index + mKey.Length;
+            int len = json.Length;
+            while (idx < len)
+            {
+                while (idx < len && (json[idx] == ' ' || json[idx] == '\t' || json[idx] == '\r' || json[idx] == '\n' || json[idx] == ','))
+                {
+                    idx++;
+                }
+                if (idx >= len || json[idx] == ']') break;
+                if (json[idx] != '"')
+                {
+                    idx++;
+                    continue;
+                }
+                idx++;
+                int start = idx;
+                while (idx < len)
+                {
+                    if (json[idx] == '\\')
+                    {
+                        idx += 2;
+                        continue;
+                    }
+                    if (json[idx] == '"') break;
+                    idx++;
+                }
+                if (idx <= len && idx >= start)
+                {
+                    string rawItem = json.Substring(start, idx - start);
+                    list.Add(UnescapeJsonString(rawItem));
+                }
+                if (idx < len && json[idx] == '"') idx++;
+            }
+            return list;
+        }
+
+        internal static List<string> ExtractIncrementalLogs(List<string> remoteLogs, ref int cursor)
+        {
+            List<string> delta = new List<string>();
+            if (remoteLogs == null || remoteLogs.Count == 0) return delta;
+            if (cursor < 0 || remoteLogs.Count < cursor)
+            {
+                cursor = 0;
+            }
+            for (int i = cursor; i < remoteLogs.Count; i++)
+            {
+                string line = remoteLogs[i];
+                if (!string.IsNullOrWhiteSpace(line))
+                {
+                    delta.Add(line);
+                }
+            }
+            cursor = remoteLogs.Count;
+            return delta;
+        }
+
+        private static void PopulateRelayResultFromJson(RelayProbeResult res, string json)
+        {
+            if (res == null || string.IsNullOrEmpty(json) || !json.StartsWith("{", StringComparison.Ordinal)) return;
+            res.RawStatusJson = json;
+            res.ApiReachable = true;
+            if (Regex.IsMatch(json, "\"http_online\"\\s*:\\s*true", RegexOptions.IgnoreCase))
+            {
+                res.HttpOnline = true;
+            }
+            if (Regex.IsMatch(json, "\"task_running\"\\s*:\\s*true", RegexOptions.IgnoreCase))
+            {
+                res.TaskRunning = true;
+            }
+            Match mTask = Regex.Match(json, "\"task_name\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
+            if (mTask.Success) res.TaskName = UnescapeJsonString(mTask.Groups[1].Value);
+            if (Regex.IsMatch(json, "\"tunnel_alive\"\\s*:\\s*true", RegexOptions.IgnoreCase))
+            {
+                res.TunnelAlive = true;
+            }
+            Match mAct = Regex.Match(json, "\"active_assignments\"\\s*:\\s*(\\d+)");
+            int act;
+            if (mAct.Success && int.TryParse(mAct.Groups[1].Value, out act))
+            {
+                res.ActiveAssignments = act;
+            }
+            Match mMod = Regex.Match(json, "\"model_id\"\\s*:\\s*\"([^\"]+)\"");
+            if (mMod.Success) res.ModelId = mMod.Groups[1].Value;
+            res.Logs = ParseLogsArrayFromStatusJson(json);
+        }
+
         internal static RelayProbeResult ParseRelayProbeOutput(string stdout)
         {
             RelayProbeResult res = new RelayProbeResult();
@@ -258,38 +448,38 @@ namespace ColabControl
                 else if (ln.StartsWith("STATUS=", StringComparison.Ordinal))
                 {
                     string json = ln.Substring(7).Trim();
-                    if (json.StartsWith("{", StringComparison.Ordinal))
-                    {
-                        res.RawStatusJson = json;
-                        res.ApiReachable = true;
-                        if (Regex.IsMatch(json, "\"http_online\"\\s*:\\s*true", RegexOptions.IgnoreCase))
-                        {
-                            res.HttpOnline = true;
-                        }
-                        if (Regex.IsMatch(json, "\"task_running\"\\s*:\\s*true", RegexOptions.IgnoreCase))
-                        {
-                            res.TaskRunning = true;
-                        }
-                        Match mTask = Regex.Match(json, "\"task_name\"\\s*:\\s*\"([^\"]*)\"");
-                        if (mTask.Success) res.TaskName = mTask.Groups[1].Value;
-                        if (Regex.IsMatch(json, "\"tunnel_alive\"\\s*:\\s*true", RegexOptions.IgnoreCase))
-                        {
-                            res.TunnelAlive = true;
-                        }
-                        Match mAct = Regex.Match(json, "\"active_assignments\"\\s*:\\s*(\\d+)");
-                        int act;
-                        if (mAct.Success && int.TryParse(mAct.Groups[1].Value, out act))
-                        {
-                            res.ActiveAssignments = act;
-                        }
-                        Match mMod = Regex.Match(json, "\"model_id\"\\s*:\\s*\"([^\"]+)\"");
-                        if (mMod.Success) res.ModelId = mMod.Groups[1].Value;
-                    }
+                    PopulateRelayResultFromJson(res, json);
                 }
             }
             if (res.Remote8080Online || res.Remote18080Online)
             {
                 res.HttpOnline = true;
+            }
+            return res;
+        }
+
+        internal static RelayActionResult ParseRelayActionResponse(int statusCode, string body, bool viaLocal)
+        {
+            RelayActionResult res = new RelayActionResult();
+            res.StatusCode = statusCode;
+            res.RawBody = body ?? "";
+            res.ViaLocalLoopback = viaLocal;
+            if (!string.IsNullOrEmpty(body))
+            {
+                if (Regex.IsMatch(body, "\"ok\"\\s*:\\s*true", RegexOptions.IgnoreCase) && (statusCode == 0 || (statusCode >= 200 && statusCode < 300)))
+                {
+                    res.Ok = true;
+                }
+                Match mMsg = Regex.Match(body, "\"message\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
+                if (mMsg.Success)
+                {
+                    res.Message = UnescapeJsonString(mMsg.Groups[1].Value);
+                }
+                else
+                {
+                    Match mErr = Regex.Match(body, "\"error\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
+                    if (mErr.Success) res.Message = UnescapeJsonString(mErr.Groups[1].Value);
+                }
             }
             return res;
         }
@@ -438,22 +628,164 @@ namespace ColabControl
             });
         }
 
+        public static Task<RelayProbeResult> ProbeRelayStatusFastAsync(string relayServer, bool skipCloud, int timeoutMs)
+        {
+            return Task.Run(delegate
+            {
+                if (IsLocalTcpPortListening(8787, 120))
+                {
+                    try
+                    {
+                        string url = string.Format("http://127.0.0.1:8787/api/status?skip_cloud={0}", skipCloud ? 1 : 0);
+                        HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                        req.Method = "GET";
+                        req.Proxy = null;
+                        req.Timeout = Math.Min(timeoutMs, skipCloud ? 3000 : 15000);
+                        req.ReadWriteTimeout = req.Timeout;
+                        using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                        using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                        {
+                            string json = (sr.ReadToEnd() ?? "").Trim();
+                            if (json.StartsWith("{", StringComparison.Ordinal))
+                            {
+                                RelayProbeResult localRes = new RelayProbeResult();
+                                localRes.SshReachable = true;
+                                PopulateRelayResultFromJson(localRes, json);
+                                return localRes;
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+                return ProbeRelayAsync(relayServer, skipCloud, timeoutMs).GetAwaiter().GetResult();
+            });
+        }
+
+        public static Task<RelayActionResult> TriggerRelayRemoteActionAsync(
+            string relayServer,
+            string apiPath,
+            string jsonBody,
+            int timeoutMs)
+        {
+            return Task.Run(delegate
+            {
+                RelayActionResult fail = new RelayActionResult();
+                if (!IsSafeRelayApiPath(apiPath))
+                {
+                    fail.Message = "非法的远端 API 路径";
+                    return fail;
+                }
+                string path = apiPath.Trim();
+                string payload = string.IsNullOrWhiteSpace(jsonBody) ? "{}" : jsonBody.Trim();
+
+                // 优先走本地 127.0.0.1:8787 环回桥接，失败再回退免交互 SSH
+                if (IsLocalTcpPortListening(8787, 120))
+                {
+                    try
+                    {
+                        byte[] bytes = Encoding.UTF8.GetBytes(payload);
+                        HttpWebRequest req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:8787" + path);
+                        req.Method = "POST";
+                        req.Proxy = null;
+                        req.ContentType = "application/json; charset=utf-8";
+                        req.ContentLength = bytes.Length;
+                        req.Timeout = Math.Min(timeoutMs, 8000);
+                        req.ReadWriteTimeout = req.Timeout;
+                        using (Stream s = req.GetRequestStream())
+                        {
+                            s.Write(bytes, 0, bytes.Length);
+                        }
+                        using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                        using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                        {
+                            string body = sr.ReadToEnd() ?? "";
+                            return ParseRelayActionResponse((int)resp.StatusCode, body, true);
+                        }
+                    }
+                    catch (WebException wex)
+                    {
+                        HttpWebResponse errResp = wex.Response as HttpWebResponse;
+                        if (errResp != null)
+                        {
+                            int code = (int)errResp.StatusCode;
+                            string errBody = "";
+                            try
+                            {
+                                using (StreamReader sr = new StreamReader(errResp.GetResponseStream(), Encoding.UTF8))
+                                {
+                                    errBody = sr.ReadToEnd() ?? "";
+                                }
+                            }
+                            catch
+                            {
+                            }
+                            finally
+                            {
+                                errResp.Dispose();
+                            }
+                            if (code == 400 || code == 401 || code == 403 || code == 404 || code == 409)
+                            {
+                                return ParseRelayActionResponse(code, errBody, true);
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                if (!IsSafeSshTarget(relayServer))
+                {
+                    fail.Message = "未配置有效中转服务器";
+                    return fail;
+                }
+                string srv = relayServer.Trim();
+                string payloadB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(payload));
+                int curlSec = Math.Max(4, Math.Min(25, timeoutMs / 1000));
+                string remoteCmd = string.Format(
+                    "printf '%s' '{0}' | base64 -d | curl -sS --max-time {1} -w '\\nHTTP_CODE=%{{http_code}}' -X POST -H 'Content-Type: application/json' --data-binary @- 'http://127.0.0.1:8787{2}'",
+                    payloadB64,
+                    curlSec,
+                    path);
+                string sshArgs = string.Format(
+                    "-o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new {0} \"{1}\"",
+                    srv,
+                    remoteCmd.Replace("\"", "\\\""));
+                int ec;
+                string stdout;
+                string stderr;
+                bool ok = RunQuickCapture(AppPaths.SshExe, sshArgs, timeoutMs, out ec, out stdout, out stderr);
+                if (!ok || ec != 0)
+                {
+                    fail.Message = string.IsNullOrEmpty(stderr) ? ("SSH 远端请求失败 (exit=" + ec + ")") : stderr.Trim();
+                    return fail;
+                }
+
+                int httpCode = 0;
+                string respBody = stdout ?? "";
+                Match mCode = Regex.Match(respBody, @"(?:^|\r?\n)HTTP_CODE=(\d+)\s*$");
+                if (mCode.Success)
+                {
+                    int.TryParse(mCode.Groups[1].Value, out httpCode);
+                    respBody = respBody.Substring(0, mCode.Index).Trim();
+                }
+                RelayActionResult parsed = ParseRelayActionResponse(httpCode, respBody, false);
+                if (!parsed.Ok && string.IsNullOrEmpty(parsed.Message))
+                {
+                    parsed.Message = string.IsNullOrEmpty(respBody) ? ("远端返回 HTTP " + httpCode) : respBody;
+                }
+                return parsed;
+            });
+        }
+
         public static Task<bool> TriggerRelayRemoteTunnelAsync(string relayServer)
         {
             return Task.Run(delegate
             {
-                if (!IsSafeSshTarget(relayServer)) return false;
-                string srv = relayServer.Trim();
-                string remoteCmd = "curl -sS --max-time 10 -X POST -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:8787/api/tunnel";
-                string sshArgs = string.Format(
-                    "-o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new {0} \"{1}\"",
-                    srv,
-                    remoteCmd);
-                int ec;
-                string stdout;
-                string stderr;
-                bool ok = RunQuickCapture(AppPaths.SshExe, sshArgs, 14000, out ec, out stdout, out stderr);
-                return ok && ec == 0 && !string.IsNullOrEmpty(stdout) && stdout.IndexOf("\"ok\"", StringComparison.OrdinalIgnoreCase) >= 0;
+                RelayActionResult res = TriggerRelayRemoteActionAsync(relayServer, "/api/tunnel", "{}", 14000).GetAwaiter().GetResult();
+                return res.Ok;
             });
         }
 

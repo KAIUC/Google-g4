@@ -1,7 +1,7 @@
 # Linux 服务器中转与桥接指南（一键抢机 → 桥接本地电脑）
 
 本目录提供一套**零第三方 Python 依赖**的 Linux 服务端控制器（适用美东/欧洲 VPS、Ubuntu/Debian 服务器或飞牛 fnOS NAS），用于：
-1. 在海外/常驻服务器上**一键抢占 Colab G4 显卡并自动部署满血 6M KV Infernix**（100% 复用仓库内 `colab-tools/remote_deploy_cyberfrost_infernix.py`）；
+1. 在海外/常驻服务器上**一键抢占 Colab GPU 并按实际显卡自动分派部署脚本**（`G4 → Infernix 满血 6M KV`、`H100 → SGLang`、`A100 → llama.cpp`，100% 复用仓库内 `colab-tools/` 脚本）；
 2. 由服务器后台常驻维持自愈 Colab SSH 隧道（海外 VPS 紧邻 Colab 机房，比家宽直连更稳、零本地代理冲突）；
 3. 通过 **SSH 加密转发** 或 **Tailscale / WireGuard 私人内网** 安全桥接到你的一台或多台本地电脑，本地 OpenCode 无需改配置继续直连 `http://127.0.0.1:8080/v1`。
 
@@ -119,7 +119,7 @@ export TG_ALLOWED_CHAT_IDS="你的数字ChatID"
 # 若本地 NAS 需走代理连 Telegram API，可追加: export TG_PROXY="http://127.0.0.1:7890"
 python3 linux-relay/tg_bot.py --bind 127.0.0.1 --local-port 8080
 ```
-启动后在手机给机器人发送 `/menu` 即可弹出内联控制按钮（`🚀 抢 G4 满血部署` / `⚡ 智能阶梯` / `📊 查显存与余额` / `🔌 仅重连隧道` / `🛑 收工停卡防扣点` 带二次确认）。
+启动后在手机给机器人发送 `/menu` 即可弹出内联控制按钮（`🚀 抢 G4 满血部署` / `⚡ 智能阶梯` / `📊 查显存与余额` / `🔌 仅重连隧道` / `🛑 收工停卡防扣点` 带二次确认）。机器人同时内置**云端长时闲置防烧钱提醒**（默认 `TG_IDLE_WARN_MINS=60`，连续闲置 60 分钟推送带「立即停卡 / 1 小时后再提醒」按钮的温和提醒，设为 `0` 关闭，绝不擅自自动停卡）。
 
 ### 3. `systemd` 后台开机常驻（推荐）
 ```bash

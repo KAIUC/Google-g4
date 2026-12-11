@@ -37,6 +37,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 REPO_ROOT = Path(__file__).resolve().parent.parent
 COLAB_TOOLS_DIR = REPO_ROOT / "colab-tools"
 DEPLOY_PY = COLAB_TOOLS_DIR / "remote_deploy_cyberfrost_infernix.py"
+DEPLOY_SGLANG_PY = COLAB_TOOLS_DIR / "remote_deploy_cyberfrost_sglang.py"
+DEPLOY_LLAMA_PY = COLAB_TOOLS_DIR / "remote_deploy_llama.py"
 LOCAL_CACHE_TAR = COLAB_TOOLS_DIR / "cache" / "infernix-serve-sm120a.tar.gz"
 LOCAL_CACHE_SHA = COLAB_TOOLS_DIR / "cache" / "infernix-serve-sm120a.tar.gz.sha256"
 REMOTE_DEPLOY_PY = "/content/remote_deploy_cyberfrost_infernix.py"
@@ -579,9 +581,49 @@ def ensure_gpu_instance(
     raise RuntimeError(f"按策略 {gpu} 申请 GPU 均未成功，请稍后重试或在本地浏览器网页端连卡后自动接管。")
 
 
+def resolve_cloud_deploy_plan(hardware: str) -> Dict[str, Any]:
+    hw = (hardware or "").strip().upper()
+    if hw == "G4":
+        return {
+            "hardware": hw,
+            "engine": "infernix",
+            "local_script": DEPLOY_PY,
+            "remote_script": "/content/remote_deploy_cyberfrost_infernix.py",
+            "ready_marker": "CYBERFROST_INFERNIX_DEPLOY_OK",
+            "tmux_session": "deploy-cyberfrost-infernix",
+            "work_dir": "/content/infernix-work",
+            "log_file": "/content/infernix-work/deploy-cyberfrost.log",
+            "upload_rclone": True,
+            "push_infernix_cache": True,
+        }
+    if hw == "H100":
+        return {
+            "hardware": hw,
+            "engine": "sglang",
+            "local_script": DEPLOY_SGLANG_PY,
+            "remote_script": "/content/remote_deploy_cyberfrost_sglang.py",
+            "ready_marker": "DEPLOY_OK ",
+            "tmux_session": "deploy-cyberfrost-sglang",
+            "work_dir": "/content/sglang-work",
+            "log_file": "/content/sglang-work/deploy-cyberfrost.log",
+            "upload_rclone": True,
+            "push_infernix_cache": False,
+        }
+    return {
+        "hardware": hw or "UNKNOWN",
+        "engine": "llama",
+        "local_script": DEPLOY_LLAMA_PY,
+        "remote_script": "/content/remote_deploy_llama.py",
+        "ready_marker": "DEPLOY_OK ",
+        "tmux_session": "deploy-cyberfrost-llama",
+        "work_dir": "/content/llama-work",
+        "log_file": "/content/llama-work/deploy-cyberfrost.log",
+        "upload_rclone": False,
+        "push_infernix_cache": False,
+    }
+
+
 def deploy_infernix_cloud(args: argparse.Namespace, sink: Optional[List[str]] = None) -> None:
-    if not DEPLOY_PY.is_file():
-        raise FileNotFoundError(f"缺少核心部署脚本: {DEPLOY_PY}")
     colab_bin = find_colab_bin(args.colab_bin)
     sess_obj = ensure_gpu_instance(
         session=args.session,
@@ -592,28 +634,37 @@ def deploy_infernix_cloud(args: argparse.Namespace, sink: Optional[List[str]] = 
         clean_all_zombies=args.clean_all_zombies,
         sink=sink,
     )
-    if sess_obj["hardware"] != "G4":
-        log_line(
-            f"[WARN] 当前显卡为 {sess_obj['hardware']}（非 Blackwell G4），"
-            "建议在非 G4 显卡上改用 SGLang/llama.cpp 部署脚本。",
-            sink,
-        )
+    plan = resolve_cloud_deploy_plan(sess_obj.get("hardware", ""))
+    local_script = Path(plan["local_script"])
+    remote_script = str(plan["remote_script"])
+    ready_marker = str(plan["ready_marker"])
+    tmux_session = str(plan["tmux_session"])
+    work_dir = str(plan["work_dir"])
+    log_file = str(plan["log_file"])
+    engine = str(plan["engine"])
 
-    log_line("上传 remote_deploy_cyberfrost_infernix.py 至云端...", sink)
-    nbytes, sha = upload_file_via_exec(args.session, DEPLOY_PY, REMOTE_DEPLOY_PY, colab_bin, proxy=args.proxy)
+    if not local_script.is_file():
+        raise FileNotFoundError(f"缺少核心部署脚本: {local_script}")
+
+    log_line(
+        f"显卡分派: {sess_obj['hardware']} -> {local_script.name} (engine={engine})",
+        sink,
+    )
+    log_line(f"上传 {local_script.name} 至云端 ({remote_script})...", sink)
+    nbytes, sha = upload_file_via_exec(args.session, local_script, remote_script, colab_bin, proxy=args.proxy)
     log_line(f"脚本上传校验完成: {nbytes} bytes, sha256={sha[:12]}", sink)
 
-    # 可选 Google Drive rclone 凭据上传（部署完云端脚本 finally 自动销毁）
+    # 仅向支持并负责清理 /tmp/.rclone_deploy.conf 的部署脚本上传临时凭据
     remote_rclone = ""
-    if not args.disable_gdrive:
+    if plan["upload_rclone"] and not args.disable_gdrive:
         rc_local = Path(args.rclone_config) if args.rclone_config else (Path.home() / ".config" / "rclone" / "rclone.conf")
         if rc_local.is_file():
             upload_file_via_exec(args.session, rc_local, "/tmp/.rclone_deploy.conf", colab_bin, proxy=args.proxy)
             remote_rclone = "/tmp/.rclone_deploy.conf"
             log_line("已上传临时 rclone 凭据至 /tmp/.rclone_deploy.conf（部署后自动销毁）。", sink)
 
-    # 可选检查并推送本地 354MB 预编译包（如云端缺失且未走 Google Drive 直拉）
-    if LOCAL_CACHE_TAR.is_file():
+    # 仅 G4 (Blackwell sm_120a) 检查并推送本地 354MB 预编译包
+    if plan["push_infernix_cache"] and LOCAL_CACHE_TAR.is_file():
         expected_sha = ""
         if LOCAL_CACHE_SHA.is_file():
             m = re.search(r"([0-9a-fA-F]{64})", LOCAL_CACHE_SHA.read_text(encoding="utf-8", errors="ignore"))
@@ -657,71 +708,91 @@ def deploy_infernix_cloud(args: argparse.Namespace, sink: Optional[List[str]] = 
             else:
                 log_line(f"[WARN] SSH 推送预编译包失败 (exit={push.returncode})，云端将自动回退。", sink)
 
-    env_map = {
-        "REMOTE_PORT": str(args.remote_port),
-        "INFERNIX_MODEL_ID": args.model_id,
-        "MAX_CONCURRENCY": str(args.max_concurrency),
-        "VRAM_HEADROOM_MIB": str(args.vram_headroom_mib),
-        "INFERNIX_HOST_CONTEXT_MIB": str(args.host_context_mib),
-        "INFERNIX_RAM_FREE_MIB": str(args.ram_free_mib),
-        "INFERNIX_NGRAM_RESIDENCY": args.ngram_residency,
-        "INFERNIX_MAX_CONTEXT": str(args.max_context),
-        "INFERNIX_KV_CAPACITY": str(args.kv_capacity),
-        "INFERNIX_KV_DTYPE": args.kv_dtype,
-        "INFERNIX_NGRAM_DRAFT_TOKENS": str(args.ngram_draft_tokens),
-        "INFERNIX_NGRAM_MIN_MATCH": str(args.ngram_min_match),
-        "INFERNIX_NGRAM_TREE_NODES": str(args.ngram_tree_nodes),
-        "INFERNIX_PREFILL_SPLIT_WORKSPACE_MIB": str(args.prefill_split_workspace_mib),
-        "INFERNIX_A8_ACTIVATIONS": "0" if args.disable_a8_activations else "1",
-        "INFERNIX_REASONING_LOOP": args.reasoning_loop,
-        "INFERNIX_CACHE_TAR": REMOTE_CACHE_PATH,
-        "CYBERFROST_INFERNIX_HF_REPO": args.hf_repo or "",
-        "HF_TOKEN": args.hf_token or os.environ.get("HF_TOKEN", ""),
-        "GDRIVE_RCLONE_CONF": remote_rclone,
-        "GDRIVE_REMOTE": args.gdrive_remote,
-        "GDRIVE_ROOT": args.gdrive_root,
-    }
+    if engine == "infernix":
+        env_map = {
+            "REMOTE_PORT": str(args.remote_port),
+            "INFERNIX_MODEL_ID": args.model_id,
+            "MAX_CONCURRENCY": str(args.max_concurrency),
+            "VRAM_HEADROOM_MIB": str(args.vram_headroom_mib),
+            "INFERNIX_HOST_CONTEXT_MIB": str(args.host_context_mib),
+            "INFERNIX_RAM_FREE_MIB": str(args.ram_free_mib),
+            "INFERNIX_NGRAM_RESIDENCY": args.ngram_residency,
+            "INFERNIX_MAX_CONTEXT": str(args.max_context),
+            "INFERNIX_KV_CAPACITY": str(args.kv_capacity),
+            "INFERNIX_KV_DTYPE": args.kv_dtype,
+            "INFERNIX_NGRAM_DRAFT_TOKENS": str(args.ngram_draft_tokens),
+            "INFERNIX_NGRAM_MIN_MATCH": str(args.ngram_min_match),
+            "INFERNIX_NGRAM_TREE_NODES": str(args.ngram_tree_nodes),
+            "INFERNIX_PREFILL_SPLIT_WORKSPACE_MIB": str(args.prefill_split_workspace_mib),
+            "INFERNIX_A8_ACTIVATIONS": "0" if args.disable_a8_activations else "1",
+            "INFERNIX_REASONING_LOOP": args.reasoning_loop,
+            "INFERNIX_CACHE_TAR": REMOTE_CACHE_PATH,
+            "CYBERFROST_INFERNIX_HF_REPO": args.hf_repo or "",
+            "HF_TOKEN": args.hf_token or os.environ.get("HF_TOKEN", ""),
+            "GDRIVE_RCLONE_CONF": remote_rclone,
+            "GDRIVE_REMOTE": args.gdrive_remote,
+            "GDRIVE_ROOT": args.gdrive_root,
+        }
+    elif engine == "sglang":
+        env_map = {
+            "REMOTE_PORT": str(args.remote_port),
+            "DEPLOY_MODE": "single",
+            "GDRIVE_RCLONE_CONF": remote_rclone,
+            "GDRIVE_REMOTE": args.gdrive_remote,
+            "GDRIVE_ROOT": args.gdrive_root,
+            "HF_TOKEN": args.hf_token or os.environ.get("HF_TOKEN", ""),
+        }
+    else:
+        env_map = {
+            "REMOTE_PORT": str(args.remote_port),
+            "HF_TOKEN": args.hf_token or os.environ.get("HF_TOKEN", ""),
+        }
+
     env_b64 = base64.b64encode(json.dumps(env_map).encode("utf-8")).decode("ascii")
     kick_py = (
         "import base64, json, os, shlex, subprocess\n"
-        "os.makedirs('/content/infernix-work', exist_ok=True)\n"
+        f"work_dir = {work_dir!r}\n"
+        "os.makedirs(work_dir, exist_ok=True)\n"
         "subprocess.run('command -v tmux >/dev/null 2>&1 || (DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tmux)', shell=True, check=False)\n"
         f"cfg = json.loads(base64.b64decode({env_b64!r}).decode('utf-8'))\n"
-        "ef = '/content/infernix-work/.deploy_env.sh'\n"
+        "ef = os.path.join(work_dir, '.deploy_env.sh')\n"
         "with open(ef, 'w', encoding='utf-8', newline='\\n') as fh:\n"
         "    for k, v in cfg.items():\n"
         "        fh.write(f'export {k}={shlex.quote(str(v))}\\n' if v else f'unset {k}\\n')\n"
         "os.chmod(ef, 0o600)\n"
-        "logf = '/content/infernix-work/deploy-cyberfrost.log'\n"
+        f"logf = {log_file!r}\n"
         "try: os.remove(logf)\n"
         "except FileNotFoundError: pass\n"
-        "subprocess.run('tmux kill-session -t =deploy-cyberfrost-infernix 2>/dev/null || true', shell=True, check=False)\n"
-        f"cmd = f'source {{shlex.quote(ef)}} && rm -f {{shlex.quote(ef)}} && exec python3 -u {REMOTE_DEPLOY_PY} > {{shlex.quote(logf)}} 2>&1'\n"
-        "subprocess.run(['tmux', 'new-session', '-d', '-s', 'deploy-cyberfrost-infernix', 'bash', '-lc', cmd], check=True)\n"
+        f"tmux_name = {tmux_session!r}\n"
+        "subprocess.run(f'tmux kill-session -t ={tmux_name} 2>/dev/null || true', shell=True, check=False)\n"
+        f"cmd = f'source {{shlex.quote(ef)}} && rm -f {{shlex.quote(ef)}} && exec python3 -u {shlex.quote(remote_script)} > {{shlex.quote(logf)}} 2>&1'\n"
+        "subprocess.run(['tmux', 'new-session', '-d', '-s', tmux_name, 'bash', '-lc', cmd], check=True)\n"
         "print('RELAY_DEPLOY_TMUX_STARTED')\n"
     )
     rc_k, out_k = exec_colab_py(args.session, kick_py, colab_bin, proxy=args.proxy, timeout_sec=60)
     if rc_k != 0 or "RELAY_DEPLOY_TMUX_STARTED" not in out_k:
         raise RuntimeError(f"启动云端部署 tmux 失败: {out_k}")
-    log_line("云端部署 tmux 已启动，开始轮询就绪状态...", sink)
+    log_line(f"云端部署 tmux ({tmux_session}) 已启动，开始轮询就绪状态...", sink)
 
     poll_py = (
-        "import subprocess\n"
-        "alive = subprocess.run('tmux has-session -t =deploy-cyberfrost-infernix 2>/dev/null', shell=True).returncode == 0\n"
+        "import shlex, subprocess\n"
+        f"tmux_name = {tmux_session!r}\n"
+        f"logf = {log_file!r}\n"
+        "alive = subprocess.run(f'tmux has-session -t ={tmux_name} 2>/dev/null', shell=True).returncode == 0\n"
         "print('DEPLOY_TMUX_ALIVE=' + ('1' if alive else '0'))\n"
-        "print(subprocess.run('tail -n 20 /content/infernix-work/deploy-cyberfrost.log 2>&1', shell=True, text=True, capture_output=True).stdout)\n"
+        "print(subprocess.run(f'tail -n 20 {shlex.quote(logf)} 2>&1', shell=True, text=True, capture_output=True).stdout)\n"
     )
     for rnd in range(1, args.poll_max_rounds + 1):
         time.sleep(15)
         _, out_p = exec_colab_py(args.session, poll_py, colab_bin, proxy=args.proxy, timeout_sec=30)
-        if "CYBERFROST_INFERNIX_DEPLOY_OK" in out_p:
-            log_line(f"云端推理引擎部署就绪！(轮询 #{rnd})", sink)
+        if ready_marker in out_p:
+            log_line(f"云端推理引擎部署就绪 ({engine})！(轮询 #{rnd})", sink)
             return
         if "DEPLOY_TMUX_ALIVE=0" in out_p:
             raise RuntimeError(f"云端部署失败（tmux 提前退出）：\n{out_p}")
         tail = [ln.strip() for ln in out_p.splitlines() if ln.strip() and not ln.startswith("DEPLOY_TMUX_ALIVE=")]
         log_line(f"poll #{rnd}: {' | '.join(tail[-2:])}", sink)
-    raise TimeoutError("等待云端 CYBERFROST_INFERNIX_DEPLOY_OK 超时。")
+    raise TimeoutError(f"等待云端 {ready_marker.strip()} 超时。")
 
 
 def spawn_detached_tunnel(args: argparse.Namespace, sink: Optional[List[str]] = None) -> int:
@@ -744,7 +815,7 @@ def spawn_detached_tunnel(args: argparse.Namespace, sink: Optional[List[str]] = 
     for sec in range(1, 26):
         time.sleep(1)
         ok, code, body = http_get_local(args.bind, args.local_port, "/v1/models", timeout=2.0)
-        if ok and code == 200 and args.model_id in body:
+        if ok and code == 200 and ('"data"' in body or args.model_id in body):
             log_line(f"本机隧道就绪 ({sec}s): http://{args.bind}:{args.local_port}/v1/models -> 200 OK", sink)
             return proc.pid
     log_line("[WARN] 25s 内尚未探测到 200 OK，请检查 ~/.local/state/google-g4-relay/tunnel.log", sink)

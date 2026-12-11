@@ -79,6 +79,124 @@ def build_stop_confirm_keyboard() -> Dict[str, Any]:
     }
 
 
+def build_idle_warn_keyboard() -> Dict[str, Any]:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "🛑 立即收工停卡", "callback_data": "stop_ask"},
+                {"text": "🔕 1小时后再提醒", "callback_data": "snooze_idle"},
+            ]
+        ]
+    }
+
+
+def parse_gpu_utilization_pct(vram_text: str) -> Optional[float]:
+    if not vram_text:
+        return None
+    best: Optional[float] = None
+    for line in str(vram_text).splitlines():
+        matches = re.findall(r"(\d+(?:\.\d+)?)\s*%", line)
+        if matches:
+            val = float(matches[-1])
+            if best is None or val > best:
+                best = val
+    return best
+
+
+def format_idle_warning_text(st: Dict[str, Any], idle_mins: int) -> str:
+    bal = st.get("balance") or "--"
+    rate = st.get("usage_rate") or "--"
+    lines = [
+        f"⏰ 云端 GPU 已连续闲置约 {idle_mins} 分钟（防烧钱提醒）",
+        f"• 余额: {bal} | 扣点速率: {rate}",
+    ]
+    if st.get("vram"):
+        lines.append(f"• 云端硬件: {st['vram']}")
+    lines.append("• 仅温和提醒，绝不会自动停卡；如暂不使用可一键停卡省点。")
+    return "\n".join(lines)
+
+
+class IdleWatchdog:
+    """Pure state machine for long-idle cloud GPU reminders (no auto-stop)."""
+
+    def __init__(self, warn_mins: int = 60, snooze_mins: int = 60) -> None:
+        self.warn_secs = max(0, int(warn_mins)) * 60
+        self.snooze_secs = max(1, int(snooze_mins)) * 60
+        self.idle_since: Optional[float] = None
+        self.warned = False
+        self.snooze_until = 0.0
+        self._lock = threading.Lock()
+
+    def reset(self) -> None:
+        with self._lock:
+            self.idle_since = None
+            self.warned = False
+            self.snooze_until = 0.0
+
+    def snooze(self, now: Optional[float] = None) -> None:
+        t = time.monotonic() if now is None else float(now)
+        with self._lock:
+            self.idle_since = t
+            self.warned = False
+            self.snooze_until = t + self.snooze_secs
+
+    def evaluate(
+        self,
+        status: Dict[str, Any],
+        task_running: bool,
+        now: Optional[float] = None,
+    ) -> Tuple[bool, int]:
+        t = time.monotonic() if now is None else float(now)
+        with self._lock:
+            if self.warn_secs <= 0:
+                return False, 0
+            if task_running:
+                self.idle_since = None
+                self.warned = False
+                return False, 0
+
+            active = status.get("active_assignments")
+            if active is None:
+                return False, 0
+            if int(active) <= 0:
+                self.idle_since = None
+                self.warned = False
+                self.snooze_until = 0.0
+                return False, 0
+
+            is_idle: Optional[bool] = None
+            if status.get("http_online"):
+                req = status.get("requests_running")
+                if req is not None:
+                    is_idle = int(req) == 0
+                else:
+                    util = parse_gpu_utilization_pct(status.get("vram", ""))
+                    if util is not None:
+                        is_idle = util <= 5.0
+            else:
+                util = parse_gpu_utilization_pct(status.get("vram", ""))
+                if util is not None:
+                    is_idle = util <= 5.0
+
+            if is_idle is None:
+                return False, 0
+            if not is_idle:
+                self.idle_since = None
+                self.warned = False
+                return False, 0
+
+            if self.idle_since is None:
+                self.idle_since = t
+            elapsed = max(0.0, t - self.idle_since)
+            idle_mins = int(elapsed // 60)
+            if t < self.snooze_until:
+                return False, idle_mins
+            if elapsed >= self.warn_secs and not self.warned:
+                self.warned = True
+                return True, max(1, idle_mins)
+            return False, idle_mins
+
+
 def format_status_text(st: Dict[str, Any], task_running: bool, task_name: str) -> str:
     http_tag = f"🟢 在线 ({st.get('model_id') or 'OK'})" if st.get("http_online") else "🔴 离线"
     tun_tag = f"ALIVE (PID={st.get('tunnel_pid')})" if st.get("tunnel_alive") else "DOWN"
@@ -180,6 +298,52 @@ class RelayBotRunner:
         self.task_running = False
         self.task_name = ""
         self.logs: collections.deque = collections.deque(maxlen=120)
+        warn_mins = int(getattr(args, "idle_warn_mins", 60))
+        check_secs = int(getattr(args, "idle_check_secs", 300))
+        self.idle_watchdog = IdleWatchdog(warn_mins=warn_mins, snooze_mins=60)
+        self._idle_check_secs = max(30, check_secs)
+        self._idle_thread_started = False
+
+    def _start_idle_monitor(self) -> None:
+        if self._idle_thread_started or self.idle_watchdog.warn_secs <= 0:
+            return
+        self._idle_thread_started = True
+        colab_relay.log_line(
+            f"已启用云端长时闲置防烧钱提醒（阈值={self.idle_watchdog.warn_secs // 60} 分钟，巡检间隔={self._idle_check_secs}s，仅提醒不自动停卡）"
+        )
+
+        def _loop() -> None:
+            while True:
+                time.sleep(self._idle_check_secs)
+                try:
+                    with self.lock:
+                        running = self.task_running
+                    if running:
+                        self.idle_watchdog.evaluate({}, True)
+                        continue
+                    st = colab_relay.collect_status(
+                        self.args.session,
+                        self.args.bind,
+                        self.args.local_port,
+                        self.args.colab_bin,
+                        self.args.proxy,
+                        skip_cloud=False,
+                    )
+                    with self.lock:
+                        running_after = self.task_running
+                    should_warn, idle_mins = self.idle_watchdog.evaluate(st, running_after)
+                    if should_warn:
+                        msg = format_idle_warning_text(st, idle_mins)
+                        kb = build_idle_warn_keyboard()
+                        for cid in sorted(self.allowed_ids):
+                            try:
+                                self.client.send_message(cid, msg, reply_markup=kb)
+                            except Exception as exc:
+                                colab_relay.log_line(f"[WARN] 发送闲置提醒至 chat_id={cid} 失败: {redact_token(str(exc))}")
+                except Exception as exc:
+                    colab_relay.log_line(f"[WARN] 闲置看门狗巡检异常（不影响主服务）: {redact_token(str(exc))}")
+
+        threading.Thread(target=_loop, daemon=True).start()
 
     def is_authorized(self, chat_id: Optional[int]) -> bool:
         return chat_id is not None and int(chat_id) in self.allowed_ids
@@ -304,11 +468,19 @@ class RelayBotRunner:
                 "收工停卡防扣点",
                 lambda sink: colab_relay.stop_all_cloud(self.args.session, self.args.colab_bin, self.args.proxy, sink),
             )
+        elif action == "snooze_idle":
+            self.idle_watchdog.snooze()
+            self.client.send_message(
+                chat_id,
+                "🔕 已延后提醒，如云端仍持续闲置将在 1 小时后再次提醒。",
+                reply_markup=build_main_keyboard(),
+            )
         elif action == "cancel":
             self.client.send_message(chat_id, "已取消操作。", reply_markup=build_main_keyboard())
 
     def poll_forever(self) -> int:
         self.client.register_commands()
+        self._start_idle_monitor()
         offset = 0
         # 启动时跳过积压的离线旧消息，防止重启后重复触发历史抢卡
         try:
@@ -368,6 +540,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--bot-token", default=os.environ.get("TG_BOT_TOKEN", ""), help="Telegram Bot Token（建议用环境变量 TG_BOT_TOKEN）")
     p.add_argument("--allowed-chat-ids", default=os.environ.get("TG_ALLOWED_CHAT_IDS", ""), help="允许的 Chat ID 白名单，逗号分隔（必填，环境变量 TG_ALLOWED_CHAT_IDS）")
     p.add_argument("--tg-proxy", default=os.environ.get("TG_PROXY", ""), help="可选 Telegram API 代理（海外 VPS 留空）")
+    p.add_argument("--idle-warn-mins", type=int, default=int(os.environ.get("TG_IDLE_WARN_MINS", "60") or "60"), help="云端连续闲置防烧钱提醒阈值分钟数（默认 60，设为 0 关闭；仅提醒不自动停卡）")
+    p.add_argument("--idle-check-secs", type=int, default=int(os.environ.get("TG_IDLE_CHECK_SECS", "300") or "300"), help="闲置看门狗低频巡检间隔秒数（默认 300）")
     colab_relay.add_common_args(p)
     colab_relay.add_deploy_args(p)
     return p

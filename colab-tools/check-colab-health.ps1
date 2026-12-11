@@ -137,7 +137,25 @@ print("CLOUD_HEALTH_JSON=" + json.dumps(payload))
 
 Write-Host "`n[3/6] 本机隧道进程与端口监听" -ForegroundColor Cyan
 $pidText = if (Test-Path -LiteralPath $paths.PidFile) { (Get-Content -LiteralPath $paths.PidFile -Raw -ErrorAction SilentlyContinue).Trim() } else { "(无 tunnel.pid)" }
-Write-Host ("tunnel.pid 记录: {0}" -f $pidText) -ForegroundColor Gray
+$bridgePidText = if (Test-Path -LiteralPath $paths.BridgePidFile) { (Get-Content -LiteralPath $paths.BridgePidFile -Raw -ErrorAction SilentlyContinue).Trim() } else { "(无 bridge.pid)" }
+$directPidAlive = $false
+if ($pidText -match '^\d+$') {
+    $directPidAlive = ($null -ne (Get-Process -Id ([int]$pidText) -ErrorAction SilentlyContinue))
+}
+$bridgePidAlive = $false
+if ($bridgePidText -match '^\d+$') {
+    $bridgePidAlive = ($null -ne (Get-Process -Id ([int]$bridgePidText) -ErrorAction SilentlyContinue))
+}
+Write-Host ("tunnel.pid 记录: {0} ({1}) | bridge.pid 记录: {2} ({3})" -f $pidText, $(if ($directPidAlive) { "存活" } else { "未运行" }), $bridgePidText, $(if ($bridgePidAlive) { "存活" } else { "未运行" })) -ForegroundColor Gray
+if ($bridgePidAlive -and $directPidAlive) {
+    Write-Host "[告警] 同时检测到本机直连 (tunnel-colab-llm.ps1) 与服务器桥接 (client-bridge.ps1) 进程存活，存在互抢端口风险！" -ForegroundColor Red
+} elseif ($bridgePidAlive) {
+    Write-Host ("当前通道类型: 服务器桥接 (client-bridge.ps1, PID={0})" -f $bridgePidText) -ForegroundColor Cyan
+} elseif ($directPidAlive) {
+    Write-Host ("当前通道类型: 本机直连 (tunnel-colab-llm.ps1, PID={0})" -f $pidText) -ForegroundColor Green
+} else {
+    Write-Host "当前通道类型: 未检测到存活隧道 PID" -ForegroundColor Gray
+}
 
 $selfExclude = Get-ColabAncestorPids -StartPid $PID
 $tProcs = @(Get-ColabTunnelProcesses -ToolDir $toolDir -ExcludePids $selfExclude)
@@ -146,7 +164,7 @@ if ($tProcs.Count -eq 0) {
 } else {
     $wrappers = @($tProcs | Where-Object { $_.Name -match '^(powershell|pwsh)\.exe$' })
     if ($wrappers.Count -gt 1) {
-        Write-Host ("[告警] 检测到 {0} 个 tunnel-colab-llm.ps1 实例同时运行，存在互抢端口/429 风险！" -f $wrappers.Count) -ForegroundColor Red
+        Write-Host ("[告警] 检测到 {0} 个隧道守护脚本实例同时运行（直连/桥接重复拉起），存在互抢端口/429 风险！" -f $wrappers.Count) -ForegroundColor Red
     }
     foreach ($tp in $tProcs) {
         $cmdShort = if ($tp.CommandLine -and $tp.CommandLine.Length -gt 110) { $tp.CommandLine.Substring(0, 110) + "..." } else { $tp.CommandLine }
@@ -266,9 +284,16 @@ if (-not $slotsRes.Ok) {
                 $s.id, $stateTag, $taskId, $s.n_ctx, $nPrompt, $nProc, $nCache, $decoded, $tpsExtra) -ForegroundColor $color
         }
 
-        if ($busySlots.Count -ge 2) {
+        if ($primaryEngine -eq "Infernix") {
+            if ($busySlots.Count -ge 4) {
+                Write-Host ""
+                Write-Host ("  [并发满载提示] Infernix 当前已有 {0}/4 路请求并发处理，新请求将短暂排队等待空闲槽位。" -f $busySlots.Count) -ForegroundColor Yellow
+            } elseif ($busySlots.Count -ge 2) {
+                Write-Host ("  [OK] Infernix 满血 4 并发配置下当前并发 {0}/4，属于正常并发处理。" -f $busySlots.Count) -ForegroundColor Cyan
+            }
+        } elseif ($busySlots.Count -ge 2) {
             Write-Host ""
-            Write-Host ("  [僵尸双槽抢速告警] 当前有 {0} 个 llama 槽位同时处于 is_processing=true！" -f $busySlots.Count) -ForegroundColor Red
+            Write-Host ("  [僵尸双槽抢速告警] 当前有 {0} 个 {1} 槽位同时处于 is_processing=true！" -f $busySlots.Count, $(if ($primaryEngine) { $primaryEngine } else { "llama" })) -ForegroundColor Red
             Write-Host "  双槽并发推理会明显分摊带宽与显存吞吐，如其中存在已断联的 OpenCode 挂起请求，请检查客户端会话。" -ForegroundColor Yellow
         }
     } catch {
@@ -276,20 +301,23 @@ if (-not $slotsRes.Ok) {
     }
 }
 
-Write-Host "`n[6/6] 最近 tunnel.log 尾部与报错摘要" -ForegroundColor Cyan
-$logFile = $paths.LogFile
+$useBridgeLog = $bridgePidAlive -or ((-not (Test-Path -LiteralPath $paths.LogFile)) -and (Test-Path -LiteralPath $paths.BridgeLogFile))
+$logFile = if ($useBridgeLog) { $paths.BridgeLogFile } else { $paths.LogFile }
+$logName = if ($useBridgeLog) { "bridge.log" } else { "tunnel.log" }
+$logChannelTag = if ($useBridgeLog) { "服务器桥接" } else { "本机直连" }
+Write-Host ("`n[6/6] 最近 {0}（{1}）尾部与报错摘要" -f $logName, $logChannelTag) -ForegroundColor Cyan
 if (-not (Test-Path -LiteralPath $logFile)) {
-    Write-Host "  未找到 tunnel.log。" -ForegroundColor Gray
+    Write-Host ("  未找到 {0}。" -f $logName) -ForegroundColor Gray
 } else {
     $fi = Get-Item -LiteralPath $logFile
     $rotExists = Test-Path -LiteralPath ("{0}.1" -f $logFile)
-    Write-Host ("  tunnel.log 大小: {0:N1} KB | 轮转备份 tunnel.log.1: {1}" -f ($fi.Length / 1KB), $(if ($rotExists) { "存在" } else { "无" })) -ForegroundColor Gray
+    Write-Host ("  {0} 大小: {1:N1} KB | 轮转备份 {0}.1: {2}" -f $logName, ($fi.Length / 1KB), $(if ($rotExists) { "存在" } else { "无" })) -ForegroundColor Gray
 
     $tailLines = @()
     try {
         $tailLines = @(Get-Content -LiteralPath $logFile -Encoding UTF8 -Tail $LogTailLines -ErrorAction Stop)
     } catch {
-        Write-Host ("  读取 tunnel.log 失败: {0}" -f $_.Exception.Message) -ForegroundColor Yellow
+        Write-Host ("  读取 {0} 失败: {1}" -f $logName, $_.Exception.Message) -ForegroundColor Yellow
     }
 
     $cleanLines = @($tailLines | ForEach-Object { ($_ -replace "`0", "").TrimEnd() } | Where-Object { $_ })

@@ -62,6 +62,7 @@ namespace ColabControl
         private ToolStripMenuItem _miGDriveStatus;
         private ToolStripMenuItem _miGDriveSync;
         private ToolStripMenuItem _miGDriveReauth;
+        private ToolStripMenuItem _miRelayStart;
         private ToolStripMenuItem _miPushHf;
         private SoftButton _btnGpuSelect;
         private SoftContextMenuStrip _gpuMenu;
@@ -336,6 +337,8 @@ namespace ColabControl
             _moreMenu.Items.Add("仅停止本地隧道（保留云端）", null, delegate { HandleStopLocalTunnelOnly(); });
             _moreMenu.Items.Add(new ToolStripSeparator());
             _moreMenu.Items.Add("配置中转服务器与隧道模式...", null, delegate { HandleConfigureRelay(); });
+            _miRelayStart = new ToolStripMenuItem("通过中转服务器一键抢卡（自动桥接）...", null, delegate { HandleStartViaRelay(); });
+            _moreMenu.Items.Add(_miRelayStart);
             _moreMenu.Items.Add("打开服务器中转面板 (http://127.0.0.1:8787)", null, delegate { HandleOpenRelayWebPanel(); });
             _moreMenu.Items.Add(new ToolStripSeparator());
             _miGDriveStatus = new ToolStripMenuItem("查看 Google Drive 加速仓状态", null, delegate { RunNamedScript("查看 Google Drive 加速仓状态", AppPaths.SyncGDrivePs1, "-StatusOnly"); });
@@ -1380,13 +1383,23 @@ namespace ColabControl
             }
             try
             {
+                string relay = (_relayServer ?? "").Trim();
+                bool syncRelay = TaskRunner.IsSafeSshTarget(relay);
+                string extraRelay = syncRelay ? string.Format(" -RelayServer \"{0}\"", relay) : "";
                 ProcessStartInfo psi = new ProcessStartInfo();
                 psi.FileName = "powershell.exe";
-                psi.Arguments = string.Format("-NoLogo -NoExit -NoProfile -ExecutionPolicy Bypass -File \"{0}\" -Reauth", AppPaths.SyncGDrivePs1);
+                psi.Arguments = string.Format("-NoLogo -NoExit -NoProfile -ExecutionPolicy Bypass -File \"{0}\" -Reauth{1}", AppPaths.SyncGDrivePs1, extraRelay);
                 psi.WorkingDirectory = Directory.Exists(AppPaths.ToolDir) ? AppPaths.ToolDir : AppPaths.UserProfile;
                 psi.UseShellExecute = true;
                 Process.Start(psi);
-                AppendAppLog("▸ 已打开交互终端执行 Google Drive OAuth 授权续期（sync-models-to-gdrive.ps1 -Reauth），请在浏览器完成确认。", LogFormatter.ColInfo);
+                if (syncRelay)
+                {
+                    AppendAppLog(string.Format("▸ 已打开交互终端执行 Google Drive OAuth 授权续期（完成后自动同步凭据至中转服务器 {0}）。", relay), LogFormatter.ColInfo);
+                }
+                else
+                {
+                    AppendAppLog("▸ 已打开交互终端执行 Google Drive OAuth 授权续期（sync-models-to-gdrive.ps1 -Reauth），请在浏览器完成确认。", LogFormatter.ColInfo);
+                }
             }
             catch (Exception ex)
             {
@@ -1394,20 +1407,202 @@ namespace ColabControl
             }
         }
 
+        private async Task<RelayProbeResult> RunRelayRemoteTaskAndStreamAsync(
+            string relay,
+            string apiPath,
+            string jsonBody,
+            int maxWaitSeconds,
+            int pollIntervalMs,
+            CancellationToken ct)
+        {
+            RelayActionResult trigger = await TaskRunner.TriggerRelayRemoteActionAsync(relay, apiPath, jsonBody, 15000);
+            if (!trigger.Ok)
+            {
+                string reason = string.IsNullOrEmpty(trigger.Message) ? ("HTTP " + trigger.StatusCode) : trigger.Message;
+                LogFromWorker(string.Format("[错误] 中转服务器 ({0}) 触发 {1} 失败：{2}", relay, apiPath, reason), true);
+                return null;
+            }
+
+            string via = trigger.ViaLocalLoopback ? "本地 8787 环回" : "SSH 免交互通道";
+            LogFromWorker(string.Format("[中转: {0}] 已通过{1}触发 {2}，开始同步远端任务日志...", relay, via, apiPath), false);
+
+            int logCursor = 0;
+            bool sawRunning = false;
+            RelayProbeResult lastStatus = null;
+            DateTime deadline = DateTime.UtcNow.AddSeconds(Math.Max(15, maxWaitSeconds));
+            int round = 0;
+
+            while (DateTime.UtcNow < deadline)
+            {
+                try
+                {
+                    await Task.Delay(pollIntervalMs, ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    LogFromWorker(string.Format("[告警] 已停止本机日志跟随（中转服务器 {0} 的远端任务如未结束将继续运行）。", relay), true);
+                    return lastStatus;
+                }
+
+                round++;
+                RelayProbeResult st = await TaskRunner.ProbeRelayStatusFastAsync(relay, true, 9000);
+                if (st != null && st.ApiReachable)
+                {
+                    lastStatus = st;
+                    List<string> newLogs = TaskRunner.ExtractIncrementalLogs(st.Logs, ref logCursor);
+                    for (int i = 0; i < newLogs.Count; i++)
+                    {
+                        LogFromWorker("[远端] " + newLogs[i], false);
+                    }
+                    if (st.TaskRunning)
+                    {
+                        sawRunning = true;
+                    }
+                    else if (sawRunning || round >= 2)
+                    {
+                        return st;
+                    }
+                }
+            }
+
+            LogFromWorker(string.Format("[告警] 等待中转服务器 ({0}) {1} 完成超时（{2}s）。", relay, apiPath, maxWaitSeconds), true);
+            return lastStatus;
+        }
+
+        private async void HandleStartViaRelay()
+        {
+            if (_taskRunning)
+            {
+                AppendAppLog("▲ 已有任务在运行中，请等待完成或点击「中止任务」。", LogFormatter.ColWarn);
+                return;
+            }
+            string relay = (_relayServer ?? "").Trim();
+            if (!TaskRunner.IsSafeSshTarget(relay))
+            {
+                HandleConfigureRelay();
+                relay = (_relayServer ?? "").Trim();
+                if (!TaskRunner.IsSafeSshTarget(relay))
+                {
+                    AppendAppLog("▲ 未配置有效中转服务器，已取消远端抢卡。", LogFormatter.ColWarn);
+                    return;
+                }
+            }
+
+            string gpu = string.IsNullOrEmpty(_selectedGpu) ? "G4" : _selectedGpu;
+            bool isAuto = string.Equals(gpu, "AUTO", StringComparison.OrdinalIgnoreCase);
+            string reqGpu = isAuto ? "auto" : gpu;
+            string gpuDesc = isAuto ? "智能阶梯 (G4 → H100 → A100)" : gpu;
+
+            bool confirmed = SoftDialog.Confirm(
+                this,
+                "通过中转服务器一键抢卡",
+                string.Format(
+                    "目标中转服务器：{0}\n首选显卡策略：{1}\n\n将由中转服务器在云端抢卡、按卡型自动分派部署并拉通远端隧道；完成后本机自动静默建立服务器桥接并按需启动 OpenCode。",
+                    relay, gpuDesc),
+                "立即远端抢卡",
+                "取消",
+                SoftDialogTone.Deploy);
+            if (!confirmed) return;
+
+            string payload = string.Format("{{\"gpu\":\"{0}\"}}", reqGpu);
+            int code = await ExecuteManagedTask(string.Format("中转抢卡 ({0} @ {1})", gpu, relay), async delegate(CancellationToken ct)
+            {
+                RelayProbeResult finalSt = await RunRelayRemoteTaskAndStreamAsync(relay, "/api/start", payload, 900, 3000, ct);
+                if (ct.IsCancellationRequested) return -1;
+                if (finalSt == null) return 1;
+                if (!finalSt.HttpOnline)
+                {
+                    await Task.Delay(2000, ct);
+                    RelayProbeResult retrySt = await TaskRunner.ProbeRelayStatusFastAsync(relay, true, 9000);
+                    if (retrySt != null && retrySt.ApiReachable) finalSt = retrySt;
+                }
+                if (finalSt != null && finalSt.HttpOnline)
+                {
+                    LogFromWorker(string.Format("[成功] 中转服务器 ({0}) 抢卡部署与远端隧道均已就绪。", relay), false);
+                    return 0;
+                }
+                LogFromWorker(string.Format("[告警] 远端抢卡任务已结束，但服务器推理端口尚未在线，请检查上方远端日志。"), true);
+                return 1;
+            });
+
+            if (code == 0)
+            {
+                SetTaskBadge("● 4/4 连接静默桥接...", LogFormatter.ColInfo, Color.FromArgb(224, 242, 254));
+                AppendAppLog(string.Format("▸ 中转服务器 ({0}) 已就绪，正在自动建立本机静默桥接...", relay), LogFormatter.ColInfo);
+                bool ready = await StartSilentTunnelAndWaitAsync(35, 8080);
+                if (ready)
+                {
+                    SetTaskBadge("✓ 已就绪：中转桥接", LogFormatter.ColSuccess, Color.FromArgb(220, 252, 231));
+                    TriggerPortPoll();
+                    TriggerCloudPoll(false);
+                    if (TaskRunner.IsOpenCodeRunning())
+                    {
+                        AppendAppLog("✓ OpenCode 桌面端已在运行，8080 模型已就绪可直接使用。", LogFormatter.ColSuccess);
+                    }
+                    else
+                    {
+                        AppendAppLog("▸ 正在自动打开 OpenCode 桌面端...", LogFormatter.ColInfo);
+                        TaskRunner.LaunchOpenCode(LogFromWorker);
+                    }
+                    if (_trayIcon != null)
+                    {
+                        _trayIcon.ShowBalloonTip(4000, "中转抢卡完成", string.Format("已通过 {0} 桥接就绪（{1}），OpenCode 可直接使用。", relay, gpu), ToolTipIcon.Info);
+                    }
+                }
+            }
+            else
+            {
+                TriggerPortPoll();
+                TriggerCloudPoll(false);
+            }
+        }
+
         private async void HandleStopAllCloud()
         {
+            string relay = (_relayServer ?? "").Trim();
+            StopCloudStrategy strategy = TaskRunner.DecideStopCloudStrategy(
+                IsBridgeChannelActive(),
+                TaskRunner.IsLocalTcpPortListening(8787, 120),
+                relay);
+
+            string detailMsg = strategy == StopCloudStrategy.RelayFirst
+                ? string.Format("将联动中转服务器 ({0}) 与本机停止全部隧道，并销毁云端全部 Colab 实例，彻底停止计费。\n未保存的云端临时状态将被释放。", relay)
+                : "将停止本地隧道并销毁云端全部 Colab 实例，彻底停止计费。\n未保存的云端临时状态将被释放。";
+
             bool confirmed = SoftDialog.Confirm(
                 this,
                 "收工停卡",
-                "将停止本地隧道并销毁云端全部 Colab 实例，彻底停止计费。\n未保存的云端临时状态将被释放。",
+                detailMsg,
                 "确认停卡",
                 "取消",
                 SoftDialogTone.Danger);
             if (!confirmed) return;
 
-            await ExecuteManagedTask("收工停卡防扣点", delegate(CancellationToken ct)
+            await ExecuteManagedTask("收工停卡防扣点", async delegate(CancellationToken ct)
             {
-                return TaskRunner.RunPowerShellFileAsync(AppPaths.StopPs1, "", LogFromWorker, null, ct);
+                if (strategy == StopCloudStrategy.RelayFirst)
+                {
+                    RelayProbeResult stopRes = await RunRelayRemoteTaskAndStreamAsync(relay, "/api/stop", "{}", 90, 1500, ct);
+                    await TaskRunner.StopTunnelScopeAsync("all", LogFromWorker, ct);
+                    if (stopRes != null && !stopRes.TaskRunning)
+                    {
+                        return 0;
+                    }
+                    if (ct.IsCancellationRequested) return -1;
+                    LogFromWorker(string.Format("[告警] 中转服务器 ({0}) 停卡未返回完成态，尝试本机 stop-colab-llm.ps1 兜底...", relay), true);
+                    return await TaskRunner.RunPowerShellFileAsync(AppPaths.StopPs1, "", LogFromWorker, null, ct);
+                }
+
+                int localCode = await TaskRunner.RunPowerShellFileAsync(AppPaths.StopPs1, "", LogFromWorker, null, ct);
+                if (localCode == 0 || strategy != StopCloudStrategy.LocalWithRelayFallback || ct.IsCancellationRequested)
+                {
+                    return localCode;
+                }
+
+                LogFromWorker(string.Format("[告警] 本机直连停卡失败 (exit={0})，自动回退通过中转服务器 ({1}) 兜底停卡防扣点...", localCode, relay), true);
+                RelayProbeResult fbRes = await RunRelayRemoteTaskAndStreamAsync(relay, "/api/stop", "{}", 90, 1500, ct);
+                await TaskRunner.StopTunnelScopeAsync("all", LogFromWorker, ct);
+                return (fbRes != null && !fbRes.TaskRunning) ? 0 : localCode;
             });
             _activeTunnelChannel = "";
             UpdateChannelBadge();
@@ -1517,6 +1712,7 @@ namespace ColabControl
             if (_miGDriveStatus != null) _miGDriveStatus.Enabled = enabled;
             if (_miGDriveSync != null) _miGDriveSync.Enabled = enabled;
             if (_miGDriveReauth != null) _miGDriveReauth.Enabled = enabled;
+            if (_miRelayStart != null) _miRelayStart.Enabled = enabled;
             if (_miPushHf != null) _miPushHf.Enabled = enabled;
         }
 
