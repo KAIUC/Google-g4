@@ -1,0 +1,18 @@
+[Unit]
+Description=Google-g4 Relay Web Control Panel (Local/Private Only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 请将下面的 <USER> 和 /opt/Google-g4 替换为你的实际用户名和仓库路径
+User=<USER>
+WorkingDirectory=/opt/Google-g4
+# 默认仅监听 127.0.0.1:8787（配合电脑端 client-bridge.ps1 转发访问）
+# 若改绑 Tailscale 内网 IP，必须设置 Environment=COLAB_RELAY_TOKEN=你的高强度随机密钥
+ExecStart=/usr/bin/python3 /opt/Google-g4/linux-relay/colab_relay.py web --web-bind 127.0.0.1 --web-port 8787 --bind 127.0.0.1 --local-port 8080
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
