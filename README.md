@@ -82,12 +82,24 @@ Get-FileHash .\colab-tools\cache\flashinfer-sm120a-cache.tar.gz -Algorithm SHA25
 ## 快速上手
 
 ### 1. 本机前置依赖（Windows 10/11）
-1. 安装 [google-colab-cli](https://github.com/googlecolab/colab-cli) 并确保位于 `%USERPROFILE%\.local\bin\colab.exe`，完成账号登录。
-2. 生成 OpenSSH 密钥 `%USERPROFILE%\.ssh\id_ed25519`（供 `colab ssh` 隧道认证）。
-3. （可选，强烈推荐）安装 [rclone](https://rclone.org/) 至 `%USERPROFILE%\.local\bin\rclone.exe`，并配置名为 `gdrive` 的远程至 `%USERPROFILE%\.config\rclone\rclone.conf`，用于极速缓存模型权重与预编译包。
+1. **Google Colab 付费算力账号**：需具备可用计算单元（CU），可分配 G4（RTX PRO 6000 96GB）/ H100 / A100。
+2. **安装并登录 `google-colab-cli`**（强烈推荐使用 `uv`，兼容自动孤儿实例接管；脚本与控制台也会自动回退从 `PATH` 查找 `colab.exe`）：
+   ```powershell
+   # 如尚未安装 uv：irm https://astral.sh/uv/install.ps1 | iex
+   uv tool install google-colab-cli
+   colab login
+   ```
+3. **生成 OpenSSH 密钥**（如 `%USERPROFILE%\.ssh\id_ed25519` 尚不存在，供 `colab ssh` 隧道认证）：
+   ```powershell
+   ssh-keygen -t ed25519 -f "$env:USERPROFILE\.ssh\id_ed25519"
+   ```
+4. **下载 Release 预编译包**（强烈推荐）：从 [GitHub Releases](../../releases) 下载 `infernix-serve-sm120a.tar.gz` 放入 `colab-tools\cache\`（否则每次新开 G4 云端会多花 ~8 分钟编译引擎）。
+5. **网络与代理环境说明（关键）**：
+   - 脚本默认会清理 `HTTP_PROXY` / `HTTPS_PROXY` 并设 `NO_PROXY=*`（适用于**软路由透明代理**或 **Clash/v2rayN 开启 TUN 虚拟网卡模式**，可避免本地代理端口拦截 `colab.exe` 返回 `403`）。
+   - 若本机**无软路由且未开 TUN**（仅使用本地系统代理），请先在代理软件中开启 **TUN 模式**，或在命令行显式传入 `-Proxy http://127.0.0.1:<端口>`。
 
 ### 2. 配置 OpenCode
-将 `configs/opencode.example.json` 复制到 `%USERPROFILE%\.config\opencode\opencode.json`（按需调整默认模型与工作区路径；也可通过环境变量 `OPENCODE_WORKSPACE` 自定义控制台拉起 OpenCode 的默认目录）。
+将 `configs/opencode.example.json` 复制到 `%USERPROFILE%\.config\opencode\opencode.json`（按需调整模型与权限；可通过环境变量 `OPENCODE_WORKSPACE` 自定义控制台拉起 OpenCode 的默认工作区目录）。
 
 ### 3. 编译或运行桌面控制台
 - **直接使用**：从 Release 下载 `ColabControl.exe` 放入本目录 `dist\ColabControl.exe` 双击运行。
@@ -95,6 +107,13 @@ Get-FileHash .\colab-tools\cache\flashinfer-sm120a-cache.tar.gz -Algorithm SHA25
   ```powershell
   powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
   ```
+
+### 4. 首次开机与加速仓复刻（3 步达到 2 分钟秒开）
+1. **首次启动（自动转换权重，约 5–10 分钟）**：打开 `ColabControl.exe`，选择 `Infernix 极速单跑 (Cyber-Frost NVFP4)` + `G4` 并一键部署；脚本会自动从公开仓 `Blackfrost-AI/Cyber-Frost-35B-NVFP4` 拉取原权重并完成 Infernix 转换与上线。
+2. **转存自己的加速仓（二选一，不中断推理）**：
+   - **Google Drive 方案（推荐）**：安装 [rclone](https://rclone.org/) 至 `%USERPROFILE%\.local\bin\rclone.exe`，运行 `rclone config` 创建名为 `gdrive` 的远程至 `%USERPROFILE%\.config\rclone\rclone.conf`，随后在控制台点击 **「更多工具 ▾ → 增量同步云端模型到 Google Drive...」**。
+   - **私有 HuggingFace 方案**：在控制台点击 **「更多工具 ▾ → 配置 Cyber-Frost 加速仓 (HF 私有仓)...」** 填入你的仓库 ID 与带写权限的 `HF_TOKEN`，再点 **「推送云端转换产物到私有 HF 仓...」**。
+3. **第二次起极速秒开**：后续每次新开 G4 显卡都会优先从你的 Google Drive（`gdrive:Colab-Models`）或私有 HF 仓直拉已转换产物，免去下载与转换，约 **2 分钟**直接满血上线。
 
 ### 4. 常用命令行入口
 ```powershell

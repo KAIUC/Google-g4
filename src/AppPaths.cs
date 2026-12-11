@@ -9,7 +9,35 @@ namespace ColabControl
         public static readonly string OpenCodeConfigDir = Path.Combine(UserProfile, ".config", "opencode");
         public static readonly string OpenCodeConfigFile = Path.Combine(OpenCodeConfigDir, "opencode.json");
         public static readonly string ToolDir = ResolveToolDir();
-        public static readonly string ColabExe = Path.Combine(UserProfile, ".local", "bin", "colab.exe");
+        public static readonly string ColabExe = ResolveColabExe();
+
+        private static string ResolveColabExe()
+        {
+            string preferred = Path.Combine(UserProfile, ".local", "bin", "colab.exe");
+            if (File.Exists(preferred))
+            {
+                return preferred;
+            }
+            string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+            string[] dirs = pathEnv.Split(new char[] { ';' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < dirs.Length; i++)
+            {
+                try
+                {
+                    string dir = dirs[i].Trim().Trim('"');
+                    if (string.IsNullOrEmpty(dir)) continue;
+                    string cand = Path.Combine(dir, "colab.exe");
+                    if (File.Exists(cand))
+                    {
+                        return cand;
+                    }
+                }
+                catch
+                {
+                }
+            }
+            return preferred;
+        }
 
         private static string ResolveToolDir()
         {

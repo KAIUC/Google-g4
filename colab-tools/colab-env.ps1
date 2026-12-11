@@ -1,6 +1,11 @@
 ﻿# Colab OpenCode 统一共享辅助库（供所有 colab-tools PowerShell 脚本 dot-source）
 
 $script:ColabDefaultExe = Join-Path $env:USERPROFILE ".local\bin\colab.exe"
+if (-not (Test-Path -LiteralPath $script:ColabDefaultExe)) {
+    $_colabCmd = Get-Command colab.exe -ErrorAction SilentlyContinue
+    if (-not $_colabCmd) { $_colabCmd = Get-Command colab -ErrorAction SilentlyContinue }
+    if ($_colabCmd -and $_colabCmd.Source) { $script:ColabDefaultExe = $_colabCmd.Source }
+}
 $script:ColabDefaultSshExe = "C:\WINDOWS\System32\OpenSSH\ssh.exe"
 $script:ColabDefaultKeyPath = Join-Path $env:USERPROFILE ".ssh\id_ed25519"
 $script:ColabToolRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
