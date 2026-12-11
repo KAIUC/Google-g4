@@ -2,12 +2,16 @@
 """Google-g4 Telegram Bot Controller (Zero third-party dependencies).
 
 Uses Telegram Bot API Long Polling over HTTPS (outbound only, zero open ports).
-Reuses `colab_relay.py` directly for one-tap GPU allocation, full 6M KV Infernix
-deployment, tunnel healing, status inspection, and safe shutdown from mobile.
+Reuses `colab_relay.py` directly for one-tap GPU allocation, hardware-aware
+deployment (G4 Infernix / H100 SGLang / A100 llama.cpp), tunnel healing,
+HTML rich status cards, in-place progress editing, idle burn warnings, and
+safe shutdown from mobile.
 """
 
 import argparse
 import collections
+import datetime
+import html
 import json
 import os
 import re
@@ -17,7 +21,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -27,10 +31,26 @@ import colab_relay  # noqa: E402
 
 
 TOKEN_REDACT_RE = re.compile(r"bot\d+:[A-Za-z0-9_-]{10,}")
+REGION_MAP = {
+    "use1": "美东 us-east1",
+    "use4": "美东 us-east4",
+    "use5": "美东俄亥俄 us-east5",
+    "usc1": "美中 us-central1",
+    "usw1": "美西 us-west1",
+    "usw2": "美西 us-west2",
+    "usw4": "美西 us-west4",
+    "euw1": "欧洲 eu-west1",
+    "euw4": "欧洲 eu-west4",
+    "asia": "亚太",
+}
 
 
 def redact_token(text: str) -> str:
     return TOKEN_REDACT_RE.sub("bot<REDACTED>", text or "")
+
+
+def esc(text: Any) -> str:
+    return html.escape("" if text is None else str(text), quote=False)
 
 
 def parse_allowed_chat_ids(raw: str) -> Set[int]:
@@ -49,45 +69,51 @@ def parse_allowed_chat_ids(raw: str) -> Set[int]:
     return ids
 
 
-def build_main_keyboard() -> Dict[str, Any]:
-    return {
-        "inline_keyboard": [
-            [
-                {"text": "🚀 抢 G4 满血部署", "callback_data": "start:G4"},
-                {"text": "⚡ 智能阶梯 (G4→H100→A100)", "callback_data": "start:auto"},
-            ],
-            [
-                {"text": "📊 查显存 / 余额 / KV 池", "callback_data": "status"},
-                {"text": "🔌 仅重连隧道", "callback_data": "tunnel"},
-            ],
-            [
-                {"text": "📜 查看最近日志", "callback_data": "logs"},
-                {"text": "🛑 收工停卡防扣点", "callback_data": "stop_ask"},
-            ],
-        ]
-    }
+def get_display_tz() -> Tuple[datetime.timezone, str]:
+    raw = (os.environ.get("TG_TZ_OFFSET") or "8").strip()
+    try:
+        hours = float(raw)
+    except ValueError:
+        hours = 8.0
+    hours = max(-12.0, min(14.0, hours))
+    tz = datetime.timezone(datetime.timedelta(hours=hours))
+    if hours == int(hours):
+        sign = "+" if hours >= 0 else ""
+        label = f"UTC{sign}{int(hours)}"
+    else:
+        sign = "+" if hours >= 0 else ""
+        label = f"UTC{sign}{hours:g}"
+    return tz, label
 
 
-def build_stop_confirm_keyboard() -> Dict[str, Any]:
-    return {
-        "inline_keyboard": [
-            [
-                {"text": "✅ 确认立即停卡并销毁实例", "callback_data": "stop_confirm"},
-                {"text": "❌ 取消", "callback_data": "cancel"},
-            ]
-        ]
-    }
+def format_now_local() -> str:
+    tz, label = get_display_tz()
+    now_dt = datetime.datetime.now(tz)
+    return f"{now_dt.strftime('%m-%d %H:%M:%S')} {label}"
 
 
-def build_idle_warn_keyboard() -> Dict[str, Any]:
-    return {
-        "inline_keyboard": [
-            [
-                {"text": "🛑 立即收工停卡", "callback_data": "stop_ask"},
-                {"text": "🔕 1小时后再提醒", "callback_data": "snooze_idle"},
-            ]
-        ]
-    }
+def format_duration(seconds: float) -> str:
+    total = max(0, int(seconds))
+    mins, secs = divmod(total, 60)
+    hrs, mins = divmod(mins, 60)
+    if hrs > 0:
+        return f"{hrs}h {mins:02d}m {secs:02d}s"
+    if mins > 0:
+        return f"{mins:02d}:{secs:02d}"
+    return f"{secs}s"
+
+
+def render_bar(ratio: float, width: int = 10) -> str:
+    clamped = max(0.0, min(1.0, float(ratio)))
+    filled = int(round(clamped * width))
+    return "▓" * filled + "░" * (width - filled)
+
+
+def parse_float(text: str) -> Optional[float]:
+    if not text:
+        return None
+    m = re.search(r"(\d+(?:\.\d+)?)", str(text).replace(",", ""))
+    return float(m.group(1)) if m else None
 
 
 def parse_gpu_utilization_pct(vram_text: str) -> Optional[float]:
@@ -103,16 +129,376 @@ def parse_gpu_utilization_pct(vram_text: str) -> Optional[float]:
     return best
 
 
-def format_idle_warning_text(st: Dict[str, Any], idle_mins: int) -> str:
-    bal = st.get("balance") or "--"
-    rate = st.get("usage_rate") or "--"
+def parse_vram_summary(vram_text: str) -> Optional[Dict[str, Any]]:
+    if not vram_text:
+        return None
+    first = str(vram_text).splitlines()[0].strip()
+    parts = [p.strip() for p in first.split(",")]
+    if len(parts) < 3:
+        return None
+    name = (
+        parts[0]
+        .replace("NVIDIA ", "")
+        .replace(" Server Edition", "")
+        .strip()
+    )
+    used_mib = parse_float(parts[1])
+    total_mib = parse_float(parts[2])
+    util_pct = parse_float(parts[3]) if len(parts) >= 4 else parse_gpu_utilization_pct(first)
+    if used_mib is None or total_mib is None or total_mib <= 0:
+        return None
+    return {
+        "name": name,
+        "used_gib": used_mib / 1024.0,
+        "total_gib": total_mib / 1024.0,
+        "pct": (used_mib / total_mib) * 100.0,
+        "util_pct": util_pct,
+    }
+
+
+def resolve_region_label(endpoint: str) -> str:
+    if not endpoint:
+        return ""
+    m = re.search(r"gpu-[a-z0-9]+-[a-z0-9]+-([a-z0-9]+)-[a-z0-9]+", endpoint, re.IGNORECASE)
+    if not m:
+        return ""
+    zone = m.group(1).lower()
+    for prefix, label in REGION_MAP.items():
+        if zone.startswith(prefix):
+            return label
+    return zone
+
+
+def build_main_keyboard() -> Dict[str, Any]:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "🚀 抢 G4 满血", "callback_data": "start:G4"},
+                {"text": "⚡ 阶梯兜底", "callback_data": "start:auto"},
+            ],
+            [
+                {"text": "📊 刷新状态", "callback_data": "status"},
+                {"text": "🔌 接管隧道", "callback_data": "tunnel"},
+            ],
+            [
+                {"text": "📜 运行日志", "callback_data": "logs"},
+                {"text": "🛑 收工停卡", "callback_data": "stop_ask"},
+            ],
+            [
+                {"text": "💻 电脑怎么连？", "callback_data": "connect"},
+            ],
+        ]
+    }
+
+
+def build_stop_confirm_keyboard() -> Dict[str, Any]:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "✅ 确认停卡并销毁实例", "callback_data": "stop_confirm"},
+            ],
+            [
+                {"text": "↩️ 取消并返回面板", "callback_data": "cancel"},
+            ],
+        ]
+    }
+
+
+def build_idle_warn_keyboard() -> Dict[str, Any]:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "🛑 立即收工停卡", "callback_data": "stop_ask"},
+                {"text": "🔕 1小时后再提醒", "callback_data": "snooze_idle"},
+            ],
+            [
+                {"text": "📊 刷新最新状态", "callback_data": "status"},
+            ],
+        ]
+    }
+
+
+def build_subpage_keyboard(refresh_action: str = "") -> Dict[str, Any]:
+    rows: List[List[Dict[str, str]]] = []
+    if refresh_action == "logs":
+        rows.append([
+            {"text": "🔄 刷新日志", "callback_data": "logs"},
+            {"text": "📊 查看状态", "callback_data": "status"},
+        ])
+    elif refresh_action == "connect":
+        rows.append([
+            {"text": "🔌 接管服务器隧道", "callback_data": "tunnel"},
+            {"text": "📊 查看状态", "callback_data": "status"},
+        ])
+    rows.append([{"text": "⬅️ 返回主面板", "callback_data": "menu"}])
+    return {"inline_keyboard": rows}
+
+
+def format_welcome_text(idle_warn_mins: int = 60) -> str:
+    idle_tag = f"已开启（连续闲置 {idle_warn_mins} 分钟提醒）" if idle_warn_mins > 0 else "已关闭"
+    return "\n".join([
+        "<b>🤖 Google-g4 算力遥控中枢</b>",
+        "<i>海外中转抢卡 · 满血 6M KV 部署 · 零端口暴露</i>",
+        "",
+        "<b>快捷功能</b>",
+        "• 🚀 <b>抢 G4 满血</b>：G4 96G + Infernix 6M KV 缓存池",
+        "• ⚡ <b>阶梯兜底</b>：G4 → H100(SGLang) → A100(llama.cpp)",
+        "• 📊 <b>刷新状态</b>：实时显存、续航、KV 热池与实例区位",
+        "• 🔌 <b>接管隧道</b>：将云端隧道切回服务器（供电脑桥接）",
+        "• 🛑 <b>收工停卡</b>：二次确认销毁全部实例，彻底止费",
+        "",
+        f"🛡 防烧钱看门狗：{esc(idle_tag)}",
+        "👇 点下方按钮即可操作，原地刷新不刷屏：",
+    ])
+
+
+def format_connect_guide_text(local_port: int = 8080) -> str:
+    cmd = "powershell -NoProfile -ExecutionPolicy Bypass -File .\\linux-relay\\client-bridge.ps1 -Server vps1"
+    return "\n".join([
+        "<b>💻 手机抢到卡后，电脑如何连接？</b>",
+        "",
+        "<b>方式 1 · 桌面控制台一键自动联动（推荐）</b>",
+        "1. 在电脑打开 <b>Colab 算力控制台</b>（<code>ColabControl.exe</code>）",
+        "2. 点击 <b>「静默启动 / 重连隧道」</b>",
+        "3. 程序会自动识别服务器隧道在线，零互踢静默桥接 <code>8080</code> / <code>18080</code> / <code>8787</code>，顶部显示 <code>通道: 桥接 vps1</code>",
+        "4. 打开 <b>OpenCode</b> 直接对话，配置一行无需改动",
+        "",
+        "<b>方式 2 · 命令行直接桥接（点下方代码可复制）</b>",
+        f"<pre>{esc(cmd)}</pre>",
+        "",
+        f"<i>提示：桥接成功后本机 <code>127.0.0.1:{int(local_port)}/v1</code> 立即可用，浏览器还可打开 <code>http://127.0.0.1:8787</code>。</i>",
+    ])
+
+
+def format_stop_confirm_text(st: Optional[Dict[str, Any]] = None) -> str:
     lines = [
-        f"⏰ 云端 GPU 已连续闲置约 {idle_mins} 分钟（防烧钱提醒）",
-        f"• 余额: {bal} | 扣点速率: {rate}",
+        "<b>⚠️ 确认收工停卡？</b>",
+        "",
+        "此操作将停止服务器隧道并<b>销毁云端全部 Colab 实例</b>：",
+        "• 当前显存中的 KV 上下文会被释放",
+        "• 云端算力计费将立即归零（<code>Active = 0</code>）",
     ]
-    if st.get("vram"):
-        lines.append(f"• 云端硬件: {st['vram']}")
-    lines.append("• 仅温和提醒，绝不会自动停卡；如暂不使用可一键停卡省点。")
+    if st:
+        active = st.get("active_assignments")
+        rate = st.get("usage_rate") or ""
+        bal = st.get("balance") or ""
+        if active is not None:
+            meta = f"Active={active}"
+            if rate:
+                meta += f" · {rate}"
+            if bal:
+                meta += f" · 余额 {bal}"
+            lines.append(f"• 当前账单态：<code>{esc(meta)}</code>")
+    lines.append("")
+    lines.append("请确认是否立即执行：")
+    return "\n".join(lines)
+
+
+def format_idle_warning_text(st: Dict[str, Any], idle_mins: int) -> str:
+    bal_raw = st.get("balance") or "--"
+    rate_raw = st.get("usage_rate") or "--"
+    bal_num = parse_float(bal_raw)
+    rate_num = parse_float(rate_raw)
+
+    burn_est = ""
+    if rate_num and rate_num > 0:
+        wasted = (idle_mins / 60.0) * rate_num
+        burn_est = f"（本次闲置约消耗 <b>{wasted:.1f} CU</b>）"
+
+    bal_line = f"{esc(bal_raw.replace(' compute units', ' CU'))}"
+    if rate_raw and rate_raw != "--":
+        bal_line += f" · <code>{esc(rate_raw)}</code>"
+    if bal_num and rate_num and rate_num > 0:
+        bal_line += f"（余约 <b>{bal_num / rate_num:.1f}h</b>）"
+
+    lines = [
+        f"<b>⏰ 云端 GPU 已连续闲置约 {int(idle_mins)} 分钟</b>",
+        f"💸 防烧钱提醒{burn_est}",
+        "",
+        f"• <b>余额与速率</b>：{bal_line}",
+    ]
+    vinfo = parse_vram_summary(st.get("vram", ""))
+    if vinfo:
+        lines.append(
+            f"• <b>显卡状态</b>：{esc(vinfo['name'])} · "
+            f"<code>{vinfo['used_gib']:.1f}/{vinfo['total_gib']:.1f} GiB</code>"
+        )
+    elif st.get("vram"):
+        lines.append(f"• <b>云端硬件</b>：<code>{esc(st['vram'])}</code>")
+    lines.extend([
+        "",
+        "<i>仅温和提醒，绝不会自动停卡；暂不使用可一键停卡省点。</i>",
+    ])
+    return "\n".join(lines)
+
+
+def format_status_text(st: Dict[str, Any], task_running: bool, task_name: str) -> str:
+    active = st.get("active_assignments")
+    http_online = bool(st.get("http_online"))
+    tunnel_alive = bool(st.get("tunnel_alive"))
+
+    if task_running:
+        header_icon = "⏳"
+        state_badge = f"执行中：{esc(task_name)}"
+    elif http_online:
+        header_icon = "🟢"
+        state_badge = "在线就绪"
+    elif active is not None and int(active) > 0:
+        header_icon = "🟡"
+        state_badge = "云端运行中（未走服务器中转）"
+    elif active == 0:
+        header_icon = "⚪"
+        state_badge = "已关机待机（0 扣点）"
+    else:
+        header_icon = "📊"
+        state_badge = "状态已更新"
+
+    lines = [
+        f"<b>{header_icon} Google-g4 算力面板</b>  <code>{esc(format_now_local())}</code>",
+        f"<b>当前状态</b>：{state_badge}",
+        "",
+    ]
+
+    # 1. 通道与模型区块
+    if http_online:
+        model_id = st.get("model_id") or "OK"
+        pid_str = f"PID {st.get('tunnel_pid')}" if st.get("tunnel_pid") else "活跃"
+        lines.append(f"🔗 <b>中转通道</b>：🟢 已连通 <code>{esc(model_id)}</code>（{esc(pid_str)}）")
+    elif tunnel_alive:
+        lines.append(f"🔗 <b>中转通道</b>：🟡 隧道建连中（PID {esc(st.get('tunnel_pid'))}）")
+    elif active is not None and int(active) > 0:
+        lines.append("🔗 <b>中转通道</b>：🟡 未经服务器中转")
+        lines.append("   <i>当前可能走电脑直连；点「🔌 接管隧道」可切至服务器</i>")
+    else:
+        lines.append("🔗 <b>中转通道</b>：⚪ 未连接")
+
+    # 2. KV 热池与并发（仅中转在线或有数据时展示）
+    kv_used = st.get("kv_used_pages")
+    kv_cap = st.get("kv_cap_pages")
+    req_run = st.get("requests_running")
+    if kv_used is not None and kv_cap:
+        ratio = kv_used / kv_cap
+        cap_m = (kv_cap * 64) / 1048576.0
+        run_tag = f"⚡ 生成中 ({req_run})" if (req_run and int(req_run) > 0) else "空闲 (0 并发)"
+        lines.append(
+            f"🧠 <b>KV 热池</b>：<code>{render_bar(ratio)}</code> "
+            f"<b>{ratio * 100:.1f}%</b>（~{cap_m:.1f}M · {run_tag}）"
+        )
+    elif req_run is not None:
+        run_tag = f"⚡ 生成中 ({req_run})" if int(req_run) > 0 else "空闲 (0 并发)"
+        lines.append(f"🧠 <b>推理并发</b>：{run_tag}")
+
+    # 3. 云端硬件与显存进度条
+    vinfo = parse_vram_summary(st.get("vram", ""))
+    if vinfo:
+        util_str = f" · GPU {vinfo['util_pct']:.0f}%" if vinfo.get("util_pct") is not None else ""
+        ram = st.get("ram_avail_gib")
+        ram_str = f" · RAM余 {ram:.1f}G" if ram is not None else ""
+        lines.append(f"🎮 <b>云端显卡</b>：{esc(vinfo['name'])}{util_str}")
+        lines.append(
+            f"💾 <b>显存占用</b>：<code>{render_bar(vinfo['pct'] / 100.0)}</code> "
+            f"<b>{vinfo['used_gib']:.1f}/{vinfo['total_gib']:.1f} GiB</b> ({vinfo['pct']:.0f}%){ram_str}"
+        )
+    elif st.get("vram"):
+        ram = st.get("ram_avail_gib")
+        ram_str = f" | RAM余 {ram:.1f} GiB" if ram is not None else ""
+        lines.append(f"🎮 <b>云端硬件</b>：<code>{esc(st['vram'])}{ram_str}</code>")
+
+    # 4. 账单与续航区块
+    bal_raw = st.get("balance") or ""
+    rate_raw = st.get("usage_rate") or ""
+    bal_short = bal_raw.replace(" compute units", " CU").strip() or "--"
+    bal_num = parse_float(bal_raw)
+    rate_num = parse_float(rate_raw)
+    eta_str = ""
+    if bal_num and rate_num and rate_num > 0:
+        hrs = bal_num / rate_num
+        eta_str = f" · 约 <b>{hrs:.0f}h</b>" if hrs >= 24 else f" · 约 <b>{hrs:.1f}h</b>"
+    act_str = str(active) if active is not None else "--"
+    rate_part = f" · <code>{esc(rate_raw)}</code>" if rate_raw else ""
+    lines.append(f"💰 <b>算力账单</b>：Active <b>{esc(act_str)}</b> · <b>{esc(bal_short)}</b>{rate_part}{eta_str}")
+
+    # 5. 实例会话区位
+    sessions = st.get("cloud_sessions") or []
+    for sess in sessions:
+        name = sess.get("name") or "?"
+        ep = sess.get("endpoint") or ""
+        hw = sess.get("hardware") or ""
+        region = resolve_region_label(ep)
+        reg_part = f" · {region}" if region else ""
+        if ep:
+            lines.append(f"☁️ <b>实例会话</b>：<code>[{esc(name)}]</code> {esc(hw)}{esc(reg_part)}")
+            lines.append(f"   <code>{esc(ep)}</code>")
+        else:
+            lines.append(f"☁️ <b>实例会话</b>：<code>{esc(sess.get('raw', ''))}</code>")
+
+    if st.get("cloud_error"):
+        lines.append(f"⚠️ <b>云端提示</b>：<code>{esc(st['cloud_error'])}</code>")
+
+    return "\n".join(lines)
+
+
+def _infer_deploy_stage(logs: Sequence[str], is_deploy: bool) -> int:
+    joined = "\n".join(logs)
+    if not is_deploy:
+        if "本机隧道就绪" in joined or "收工停卡完成" in joined:
+            return 3
+        if "拉起持久隧道" in joined or "清理本地隧道" in joined:
+            return 2
+        return 1
+    if "本机隧道就绪" in joined:
+        return 4
+    if "部署就绪" in joined or "拉起持久隧道" in joined:
+        return 3
+    if "上传" in joined or "云端部署 tmux" in joined or "poll #" in joined:
+        return 2
+    return 1
+
+
+def format_progress_text(name: str, logs: Sequence[str], elapsed_sec: float, finished: Optional[bool] = None) -> str:
+    is_deploy = "部署" in name
+    stage = _infer_deploy_stage(logs, is_deploy)
+    if finished is True:
+        title_icon = "✅"
+        tail_state = "已完成"
+    elif finished is False:
+        title_icon = "❌"
+        tail_state = "已中止"
+    else:
+        title_icon = "⏳"
+        tail_state = "执行中"
+
+    lines = [
+        f"<b>{title_icon} {esc(name)}</b>（{tail_state} · ⏱ {esc(format_duration(elapsed_sec))}）",
+        "",
+    ]
+
+    if is_deploy:
+        steps = [
+            (1, "申请 / 接管云端 GPU 实例"),
+            (2, "从云盘拉取权重并启动引擎"),
+            (3, "打通服务器 8080 自愈隧道"),
+        ]
+        for idx, label in steps:
+            if finished is True or stage > idx:
+                mark = "✅"
+            elif finished is False and stage == idx:
+                mark = "❌"
+            elif stage == idx:
+                mark = "🔄"
+            else:
+                mark = "⬜"
+            lines.append(f"{mark} {idx}. {label}")
+        lines.append("")
+
+    recent = list(logs)[-4:]
+    if recent:
+        clipped_lines = [ln[:140] for ln in recent]
+        lines.append("<b>实时进展</b>")
+        lines.append(f"<pre>{esc(chr(10).join(clipped_lines))}</pre>")
+    else:
+        lines.append("<i>正在初始化任务，请稍候…</i>")
+
     return "\n".join(lines)
 
 
@@ -197,33 +583,6 @@ class IdleWatchdog:
             return False, idle_mins
 
 
-def format_status_text(st: Dict[str, Any], task_running: bool, task_name: str) -> str:
-    http_tag = f"🟢 在线 ({st.get('model_id') or 'OK'})" if st.get("http_online") else "🔴 离线"
-    tun_tag = f"ALIVE (PID={st.get('tunnel_pid')})" if st.get("tunnel_alive") else "DOWN"
-    kv_used = st.get("kv_used_pages")
-    kv_cap = st.get("kv_cap_pages")
-    if kv_used is not None and kv_cap:
-        kv_str = f"{kv_used:,}/{kv_cap:,} 页 ({kv_used / kv_cap * 100:.1f}%)"
-    else:
-        kv_str = "--"
-    lines = [
-        f"📊 Google-g4 状态 ({st.get('timestamp', '')})",
-        f"• 当前任务: {'⏳ ' + task_name if task_running else '✅ 空闲'}",
-        f"• 中转端口: {http_tag} | 隧道 {tun_tag}",
-        f"• KV 热池: {kv_str} | running={st.get('requests_running') if st.get('requests_running') is not None else '--'}",
-        f"• 云端实例: Active={st.get('active_assignments') if st.get('active_assignments') is not None else '--'} | 余额={st.get('balance') or '--'} | 速率={st.get('usage_rate') or '--'}",
-    ]
-    if st.get("vram"):
-        ram = st.get("ram_avail_gib")
-        ram_str = f" | RAM可用 {ram} GiB" if ram is not None else ""
-        lines.append(f"• 云端硬件: {st['vram']}{ram_str}")
-    for sess in st.get("cloud_sessions") or []:
-        lines.append(f"• 会话: {sess.get('raw', '')}")
-    if st.get("cloud_error"):
-        lines.append(f"• 云端提示: {st['cloud_error']}")
-    return "\n".join(lines)
-
-
 class TelegramClient:
     def __init__(self, token: str, tg_proxy: str = "") -> None:
         tok = (token or "").strip()
@@ -260,33 +619,133 @@ class TelegramClient:
         except Exception as exc:
             raise RuntimeError(redact_token(f"Telegram request failed on {method}: {exc}")) from None
 
-    def send_message(self, chat_id: int, text: str, reply_markup: Optional[Dict[str, Any]] = None) -> None:
-        clipped = text if len(text) <= 3900 else (text[:3860] + "\n...(已截断)")
-        payload: Dict[str, Any] = {"chat_id": chat_id, "text": clipped}
+    def send_message(
+        self,
+        chat_id: int,
+        text: str,
+        reply_markup: Optional[Dict[str, Any]] = None,
+        parse_mode: Optional[str] = "HTML",
+    ) -> Optional[int]:
+        if len(text) > 3950:
+            text = text[:3900] + "\n...(内容过长已截断)"
+            parse_mode = None
+        payload: Dict[str, Any] = {
+            "chat_id": chat_id,
+            "text": text,
+            "disable_web_page_preview": True,
+        }
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
         if reply_markup is not None:
             payload["reply_markup"] = reply_markup
-        self.call("sendMessage", payload, timeout=20.0)
-
-    def answer_callback(self, callback_id: str, text: str = "") -> None:
         try:
-            self.call("answerCallbackQuery", {"callback_query_id": callback_id, "text": text[:180]}, timeout=10.0)
+            res = self.call("sendMessage", payload, timeout=20.0)
+        except Exception as exc:
+            if parse_mode and "can't parse entities" in str(exc).lower():
+                payload.pop("parse_mode", None)
+                payload["text"] = re.sub(r"<[^>]+>", "", text)
+                res = self.call("sendMessage", payload, timeout=20.0)
+            else:
+                raise
+        result = res.get("result") or {}
+        mid = result.get("message_id")
+        return int(mid) if mid is not None else None
+
+    def edit_message(
+        self,
+        chat_id: int,
+        message_id: Optional[int],
+        text: str,
+        reply_markup: Optional[Dict[str, Any]] = None,
+        parse_mode: Optional[str] = "HTML",
+    ) -> bool:
+        if not message_id:
+            return False
+        if len(text) > 3950:
+            text = text[:3900] + "\n...(内容过长已截断)"
+            parse_mode = None
+        payload: Dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_id": int(message_id),
+            "text": text,
+            "disable_web_page_preview": True,
+        }
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        try:
+            self.call("editMessageText", payload, timeout=20.0)
+            return True
+        except Exception as exc:
+            low = str(exc).lower()
+            if "message is not modified" in low:
+                return True
+            if parse_mode and "can't parse entities" in low:
+                try:
+                    payload.pop("parse_mode", None)
+                    payload["text"] = re.sub(r"<[^>]+>", "", text)
+                    self.call("editMessageText", payload, timeout=20.0)
+                    return True
+                except Exception:
+                    return False
+            return False
+
+    def send_or_edit(
+        self,
+        chat_id: int,
+        message_id: Optional[int],
+        text: str,
+        reply_markup: Optional[Dict[str, Any]] = None,
+        parse_mode: Optional[str] = "HTML",
+    ) -> Optional[int]:
+        if message_id and self.edit_message(chat_id, message_id, text, reply_markup=reply_markup, parse_mode=parse_mode):
+            return message_id
+        return self.send_message(chat_id, text, reply_markup=reply_markup, parse_mode=parse_mode)
+
+    def answer_callback(self, callback_id: str, text: str = "", show_alert: bool = False) -> None:
+        if not callback_id:
+            return
+        try:
+            payload: Dict[str, Any] = {"callback_query_id": callback_id, "text": text[:180]}
+            if show_alert:
+                payload["show_alert"] = True
+            self.call("answerCallbackQuery", payload, timeout=10.0)
         except Exception:
             pass
 
     def register_commands(self) -> None:
         cmds = [
-            {"command": "menu", "description": "打开一键控制面板按钮"},
-            {"command": "status", "description": "查看显存、CU 余额与 KV 热池状态"},
+            {"command": "menu", "description": "打开算力遥控主面板"},
+            {"command": "status", "description": "实时显存、续航、KV 热池与实例状态"},
             {"command": "start_g4", "description": "一键抢 G4 并部署满血 6M KV Infernix"},
             {"command": "start_auto", "description": "智能阶梯抢卡 (G4→H100→A100)"},
-            {"command": "tunnel", "description": "仅重连服务器到 Colab 的 SSH 隧道"},
+            {"command": "tunnel", "description": "由服务器接管 / 重连 Colab 隧道"},
+            {"command": "connect", "description": "查看电脑端一键连接指引"},
             {"command": "logs", "description": "查看最近运行日志"},
-            {"command": "stop", "description": "收工停卡防扣点（需二次确认）"},
+            {"command": "stop", "description": "收工停卡防扣点（二次确认）"},
         ]
         try:
             self.call("setMyCommands", {"commands": cmds}, timeout=15.0)
         except Exception as exc:
             colab_relay.log_line(f"[WARN] 注册菜单命令失败（不影响使用）: {exc}")
+
+
+def callback_toast_for_action(action: str) -> str:
+    mapping = {
+        "menu": "已返回主面板",
+        "status": "🔍 正在刷新云端与隧道状态…",
+        "start:G4": "🚀 启动抢 G4 满血部署…",
+        "start:auto": "⚡ 启动智能阶梯抢卡…",
+        "tunnel": "🔌 正在接管服务器隧道…",
+        "logs": "📜 加载运行日志…",
+        "connect": "💻 显示电脑连接指引",
+        "stop_ask": "⚠️ 请二次确认停卡",
+        "stop_confirm": "🛑 正在停止隧道并销毁实例…",
+        "snooze_idle": "🔕 已延后 1 小时提醒",
+        "cancel": "已取消操作",
+    }
+    return mapping.get(action, "已收到指令")
 
 
 class RelayBotRunner:
@@ -298,6 +757,7 @@ class RelayBotRunner:
         self.task_running = False
         self.task_name = ""
         self.logs: collections.deque = collections.deque(maxlen=120)
+        self._last_status: Optional[Dict[str, Any]] = None
         warn_mins = int(getattr(args, "idle_warn_mins", 60))
         check_secs = int(getattr(args, "idle_check_secs", 300))
         self.idle_watchdog = IdleWatchdog(warn_mins=warn_mins, snooze_mins=60)
@@ -329,6 +789,7 @@ class RelayBotRunner:
                         self.args.proxy,
                         skip_cloud=False,
                     )
+                    self._last_status = st
                     with self.lock:
                         running_after = self.task_running
                     should_warn, idle_mins = self.idle_watchdog.evaluate(st, running_after)
@@ -348,16 +809,30 @@ class RelayBotRunner:
     def is_authorized(self, chat_id: Optional[int]) -> bool:
         return chat_id is not None and int(chat_id) in self.allowed_ids
 
-    def _start_bg(self, chat_id: int, name: str, fn: Any) -> None:
+    def _start_bg(
+        self,
+        chat_id: int,
+        name: str,
+        fn: Any,
+        source_message_id: Optional[int] = None,
+        show_connect_tip: bool = False,
+    ) -> None:
         with self.lock:
             if self.task_running:
-                self.client.send_message(chat_id, f"⚠️ 已有任务运行中：{self.task_name}，请稍候完成后再操作。")
+                busy_txt = (
+                    f"<b>⚠️ 已有任务正在运行</b>\n"
+                    f"• 当前任务：<code>{esc(self.task_name)}</code>\n"
+                    f"• 请等待完成后再发起新操作，或点下方查看实时日志。"
+                )
+                self.client.send_or_edit(chat_id, source_message_id, busy_txt, reply_markup=build_subpage_keyboard("logs"))
                 return
             self.task_running = True
             self.task_name = name
             self.logs.clear()
 
-        self.client.send_message(chat_id, f"⏳ 已启动任务：{name}\n进度与最终结果将自动推送到此窗口。")
+        started_at = time.monotonic()
+        init_txt = format_progress_text(name, [], 0.0, finished=None)
+        progress_mid = self.client.send_or_edit(chat_id, source_message_id, init_txt, reply_markup=None)
 
         def worker() -> None:
             last_push = [time.monotonic()]
@@ -368,10 +843,11 @@ class RelayBotRunner:
                     super().append(item)
                     self_logs.append(item)
                     now = time.monotonic()
-                    if any(k in item for k in milestone_kw) or (now - last_push[0] >= 45.0):
+                    if any(k in item for k in milestone_kw) or (now - last_push[0] >= 12.0):
                         last_push[0] = now
                         try:
-                            client.send_message(chat_id, f"📡 [{name}]\n{item}")
+                            card = format_progress_text(name, self_logs, now - started_at, finished=None)
+                            client.edit_message(chat_id, progress_mid, card, reply_markup=None)
                         except Exception:
                             pass
 
@@ -380,23 +856,40 @@ class RelayBotRunner:
             try:
                 sink = TgSink()
                 fn(sink)
+                elapsed = time.monotonic() - started_at
                 st = colab_relay.collect_status(
                     self.args.session, self.args.bind, self.args.local_port,
                     self.args.colab_bin, self.args.proxy, skip_cloud=False,
                 )
+                self._last_status = st
+                if "收工停卡" in name:
+                    self.idle_watchdog.reset()
+
+                done_card = format_progress_text(name, self_logs, elapsed, finished=True)
+                client.edit_message(chat_id, progress_mid, done_card, reply_markup=None)
+
                 summary = format_status_text(st, False, "")
+                tip = (
+                    "\n\n💡 <i>回到电脑打开 ColabControl 点「静默启动 / 重连隧道」即可自动桥接。</i>"
+                    if (show_connect_tip and st.get("http_online"))
+                    else ""
+                )
                 client.send_message(
                     chat_id,
-                    f"✅ 任务完成：{name}\n\n{summary}",
+                    f"<b>✅ {esc(name)} 已完成</b>（用时 {esc(format_duration(elapsed))}）\n\n{summary}{tip}",
                     reply_markup=build_main_keyboard(),
                 )
             except Exception as exc:
+                elapsed = time.monotonic() - started_at
                 err_txt = redact_token(str(exc))
                 self.logs.append(f"✕ {err_txt}")
                 try:
+                    fail_card = format_progress_text(name, self_logs, elapsed, finished=False)
+                    client.edit_message(chat_id, progress_mid, fail_card, reply_markup=None)
                     client.send_message(
                         chat_id,
-                        f"❌ 任务失败：{name}\n原因：{err_txt}",
+                        f"<b>❌ {esc(name)} 失败</b>（用时 {esc(format_duration(elapsed))}）\n\n"
+                        f"<b>原因</b>\n<pre>{esc(err_txt[:1500])}</pre>",
                         reply_markup=build_main_keyboard(),
                     )
                 except Exception:
@@ -408,58 +901,105 @@ class RelayBotRunner:
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _run_start_gpu(self, chat_id: int, gpu: str) -> None:
+    def _run_start_gpu(self, chat_id: int, gpu: str, source_message_id: Optional[int] = None) -> None:
+        label = "抢 G4 满血部署" if gpu.upper() == "G4" else f"智能阶梯抢机部署 ({gpu})"
+
         def _job(sink: List[str]) -> None:
             a = argparse.Namespace(**vars(self.args))
             a.gpu = gpu
             colab_relay.deploy_infernix_cloud(a, sink)
             colab_relay.spawn_detached_tunnel(a, sink)
 
-        self._start_bg(chat_id, f"一键抢机部署 ({gpu})", _job)
+        self._start_bg(chat_id, label, _job, source_message_id=source_message_id, show_connect_tip=True)
 
-    def _send_status(self, chat_id: int) -> None:
+    def _send_status(self, chat_id: int, source_message_id: Optional[int] = None) -> None:
+        loading_txt = (
+            f"<b>🔍 正在刷新算力状态…</b>  <code>{esc(format_now_local())}</code>\n"
+            "<i>正在查询云端显存、余额、KV 热池与隧道健康度，请稍候 2–5 秒。</i>"
+        )
+        target_mid = self.client.send_or_edit(
+            chat_id, source_message_id, loading_txt, reply_markup=build_main_keyboard()
+        )
+
         def _job() -> None:
-            st = colab_relay.collect_status(
-                self.args.session, self.args.bind, self.args.local_port,
-                self.args.colab_bin, self.args.proxy, skip_cloud=False,
-            )
-            with self.lock:
-                running, name = self.task_running, self.task_name
-            self.client.send_message(
-                chat_id,
-                format_status_text(st, running, name),
-                reply_markup=build_main_keyboard(),
-            )
+            try:
+                st = colab_relay.collect_status(
+                    self.args.session, self.args.bind, self.args.local_port,
+                    self.args.colab_bin, self.args.proxy, skip_cloud=False,
+                )
+                self._last_status = st
+                with self.lock:
+                    running, name = self.task_running, self.task_name
+                self.client.send_or_edit(
+                    chat_id,
+                    target_mid,
+                    format_status_text(st, running, name),
+                    reply_markup=build_main_keyboard(),
+                )
+            except Exception as exc:
+                self.client.send_or_edit(
+                    chat_id,
+                    target_mid,
+                    f"<b>❌ 查询状态失败</b>\n<pre>{esc(redact_token(str(exc))[:1200])}</pre>",
+                    reply_markup=build_main_keyboard(),
+                )
 
         threading.Thread(target=_job, daemon=True).start()
 
-    def _send_logs(self, chat_id: int) -> None:
+    def _send_logs(self, chat_id: int, source_message_id: Optional[int] = None) -> None:
         tail = list(self.logs)[-25:]
-        txt = "\n".join(tail) if tail else "暂无运行日志。"
-        self.client.send_message(chat_id, f"📜 最近日志 ({len(tail)} 条)：\n{txt}")
+        if tail:
+            body = "\n".join(tail)
+            if len(body) > 3200:
+                body = "...(较早日志已折叠)\n" + body[-3150:]
+            txt = (
+                f"<b>📜 最近运行日志</b>（{len(tail)} 条 · <code>{esc(format_now_local())}</code>）\n\n"
+                f"<pre>{esc(body)}</pre>"
+            )
+        else:
+            txt = (
+                f"<b>📜 最近运行日志</b>（<code>{esc(format_now_local())}</code>）\n\n"
+                "<i>暂无任务执行日志。发起抢卡、接管隧道或停卡后，这里会保留最近 120 条明细。</i>"
+            )
+        self.client.send_or_edit(chat_id, source_message_id, txt, reply_markup=build_subpage_keyboard("logs"))
 
-    def handle_action(self, chat_id: int, action: str) -> None:
+    def handle_action(self, chat_id: int, action: str, source_message_id: Optional[int] = None) -> None:
         if action in ("/start", "/menu", "/help", "menu"):
-            self.client.send_message(
+            warn_mins = self.idle_watchdog.warn_secs // 60
+            self.client.send_or_edit(
                 chat_id,
-                "🤖 Google-g4 手机遥控面板\n选择操作即可控制服务器抢机、重连隧道或收工停卡：",
+                source_message_id if action == "menu" else None,
+                format_welcome_text(warn_mins),
                 reply_markup=build_main_keyboard(),
             )
         elif action in ("/status", "status"):
-            self.client.send_message(chat_id, "🔍 正在查询云端显存、余额与本地隧道状态...")
-            self._send_status(chat_id)
+            self._send_status(chat_id, source_message_id=source_message_id if action == "status" else None)
         elif action in ("/start_g4", "start:G4"):
-            self._run_start_gpu(chat_id, "G4")
+            self._run_start_gpu(chat_id, "G4", source_message_id=None)
         elif action in ("/start_auto", "start:auto"):
-            self._run_start_gpu(chat_id, "auto")
+            self._run_start_gpu(chat_id, "auto", source_message_id=None)
         elif action in ("/tunnel", "tunnel"):
-            self._start_bg(chat_id, "仅重连 Colab 隧道", lambda sink: colab_relay.spawn_detached_tunnel(self.args, sink))
-        elif action in ("/logs", "logs"):
-            self._send_logs(chat_id)
-        elif action in ("/stop", "stop_ask"):
-            self.client.send_message(
+            self._start_bg(
                 chat_id,
-                "⚠️ 确认要停止隧道并销毁云端全部 Colab 实例吗？（此操作将释放当前显存上下文并停止计费）",
+                "接管 / 重连 Colab 隧道",
+                lambda sink: colab_relay.spawn_detached_tunnel(self.args, sink),
+                source_message_id=None,
+                show_connect_tip=True,
+            )
+        elif action in ("/connect", "connect"):
+            self.client.send_or_edit(
+                chat_id,
+                source_message_id if action == "connect" else None,
+                format_connect_guide_text(self.args.local_port),
+                reply_markup=build_subpage_keyboard("connect"),
+            )
+        elif action in ("/logs", "logs"):
+            self._send_logs(chat_id, source_message_id=source_message_id if action == "logs" else None)
+        elif action in ("/stop", "stop_ask"):
+            self.client.send_or_edit(
+                chat_id,
+                source_message_id if action == "stop_ask" else None,
+                format_stop_confirm_text(self._last_status),
                 reply_markup=build_stop_confirm_keyboard(),
             )
         elif action == "stop_confirm":
@@ -467,16 +1007,28 @@ class RelayBotRunner:
                 chat_id,
                 "收工停卡防扣点",
                 lambda sink: colab_relay.stop_all_cloud(self.args.session, self.args.colab_bin, self.args.proxy, sink),
+                source_message_id=source_message_id,
+                show_connect_tip=False,
             )
         elif action == "snooze_idle":
             self.idle_watchdog.snooze()
-            self.client.send_message(
+            tz, label = get_display_tz()
+            next_dt = datetime.datetime.now(tz) + datetime.timedelta(seconds=self.idle_watchdog.snooze_secs)
+            self.client.send_or_edit(
                 chat_id,
-                "🔕 已延后提醒，如云端仍持续闲置将在 1 小时后再次提醒。",
+                source_message_id,
+                f"<b>🔕 已延后闲置提醒</b>\n"
+                f"若云端 GPU 仍持续闲置，将在 <code>{next_dt.strftime('%H:%M')} {esc(label)}</code> 后再次提醒。",
                 reply_markup=build_main_keyboard(),
             )
         elif action == "cancel":
-            self.client.send_message(chat_id, "已取消操作。", reply_markup=build_main_keyboard())
+            warn_mins = self.idle_watchdog.warn_secs // 60
+            self.client.send_or_edit(
+                chat_id,
+                source_message_id,
+                "<b>✅ 已取消操作</b>\n\n" + format_welcome_text(warn_mins),
+                reply_markup=build_main_keyboard(),
+            )
 
     def poll_forever(self) -> int:
         self.client.register_commands()
@@ -509,11 +1061,13 @@ class RelayBotRunner:
                         cb = upd["callback_query"]
                         msg = cb.get("message") or {}
                         chat_id = (msg.get("chat") or {}).get("id")
+                        msg_id = msg.get("message_id")
                         if not self.is_authorized(chat_id):
                             colab_relay.log_line(f"[SECURITY] 忽略未授权 callback chat_id={chat_id}")
                             continue
-                        self.client.answer_callback(cb.get("id", ""), "已收到指令")
-                        self.handle_action(int(chat_id), str(cb.get("data") or "").strip())
+                        act = str(cb.get("data") or "").strip()
+                        self.client.answer_callback(cb.get("id", ""), callback_toast_for_action(act))
+                        self.handle_action(int(chat_id), act, source_message_id=int(msg_id) if msg_id is not None else None)
                     elif "message" in upd:
                         msg = upd["message"]
                         chat_id = (msg.get("chat") or {}).get("id")
@@ -524,7 +1078,7 @@ class RelayBotRunner:
                         if "@" in text:
                             text = text.split("@", 1)[0]
                         if text:
-                            self.handle_action(int(chat_id), text)
+                            self.handle_action(int(chat_id), text, source_message_id=None)
             except KeyboardInterrupt:
                 colab_relay.log_line("收到退出信号，Telegram 机器人停止。")
                 return 0
